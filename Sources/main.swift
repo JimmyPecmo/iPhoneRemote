@@ -236,17 +236,41 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
     ]
 }
 
+enum InputPreferences {
+    static let mouseKey = "mouseSensitivity"
+    static let scrollKey = "scrollSpeed"
+    static let defaultMouse = 0.30
+    static let defaultScroll = 0.10
+    static func register() { UserDefaults.standard.register(defaults:[mouseKey:defaultMouse,scrollKey:defaultScroll]) }
+    static var mouse: Double { UserDefaults.standard.double(forKey:mouseKey) }
+    static var scroll: Double { UserDefaults.standard.double(forKey:scrollKey) }
+}
+final class ImmersiveWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
 final class Pad: NSView {
     let hid: HID
     private var tracking: NSTrackingArea?
     private var focused = false
-    var onEscape: (() -> Void)?
+    var onExit: (() -> Void)?
+    var onSettings: (() -> Void)?
+    private var remainderX = 0.0
+    private var remainderY = 0.0
+    private var remainderScroll = 0.0
+    private func resetMotion() { remainderX = 0; remainderY = 0; remainderScroll = 0 }
+    private static func whole(_ amount: Double, _ remainder: inout Double) -> Int {
+        let total = amount + remainder
+        let n = Int(total.rounded(.towardZero))
+        remainder = total - Double(n)
+        return n
+    }
     var isFullScreenPad = false
     init(hid: HID) { self.hid = hid; super.init(frame: .zero); wantsLayer = true }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     override var acceptsFirstResponder: Bool { true }
-    override func becomeFirstResponder() -> Bool { focused = true; needsDisplay = true; return true }
-    override func resignFirstResponder() -> Bool { focused = false; hid.release(); needsDisplay = true; return true }
+    override func becomeFirstResponder() -> Bool { resetMotion(); focused = true; needsDisplay = true; return true }
+    override func resignFirstResponder() -> Bool { resetMotion(); focused = false; hid.release(); needsDisplay = true; return true }
     override func updateTrackingAreas() {
         if let tracking = tracking { removeTrackingArea(tracking) }
         let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect,.activeInKeyWindow,.mouseMoved,.mouseEnteredAndExited], owner: self, userInfo: nil)
@@ -263,23 +287,32 @@ final class Pad: NSView {
         let s = (text as NSString).size(withAttributes: a)
         (text as NSString).draw(at: NSPoint(x:(bounds.width-s.width)/2,y:bounds.midY+8),withAttributes:a)
         let hint = isFullScreenPad
-            ? "Move • Click • Scroll • Type   |   Esc to exit full screen"
-            : "Move • Click • Scroll • Type   |   Esc to release"
+            ? "Move • Click • Scroll • Type   |   ⌥ Esc to exit full screen   |   ⌘ , Settings"
+            : "Move • Click • Scroll • Type   |   ⌥ Esc to release"
         let b: [NSAttributedString.Key:Any] = [.font:NSFont.systemFont(ofSize: 12),.foregroundColor:NSColor.secondaryLabelColor]
         let hs = (hint as NSString).size(withAttributes:b)
         (hint as NSString).draw(at:NSPoint(x:(bounds.width-hs.width)/2,y:bounds.midY-22),withAttributes:b)
     }
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 {
-            if let onEscape = onEscape { onEscape() }
-            else { window?.makeFirstResponder(nil) }
+        let mods = event.modifierFlags.intersection([.control,.option,.shift,.command])
+        if event.keyCode == 53 && mods == .option {
+            hid.release()
+            if let onExit = onExit { onExit() } else { window?.makeFirstResponder(nil) }
             return
+        }
+        if event.keyCode == 43 && mods == .command {
+            hid.release(); onSettings?(); return
         }
         hid.flags(event); hid.key(event,down:true)
     }
     override func keyUp(with event: NSEvent) { hid.key(event,down:false) }
     override func flagsChanged(with event: NSEvent) { hid.flags(event) }
-    private func motion(_ e:NSEvent) { if focused { hid.pointer(dx:Int(e.deltaX.rounded()),dy:Int(e.deltaY.rounded())) } }
+    private func motion(_ e:NSEvent) {
+        guard focused else { return }
+        let dx = Self.whole(Double(e.deltaX)*InputPreferences.mouse,&remainderX)
+        let dy = Self.whole(Double(e.deltaY)*InputPreferences.mouse,&remainderY)
+        if dx != 0 || dy != 0 { hid.pointer(dx:dx,dy:dy) }
+    }
     override func mouseMoved(with e:NSEvent) { motion(e) }
     override func mouseDragged(with e:NSEvent) { motion(e) }
     override func rightMouseDragged(with e:NSEvent) { motion(e) }
@@ -291,7 +324,9 @@ final class Pad: NSView {
     override func rightMouseDown(with e:NSEvent) { if focused { hid.pointer(button:2,down:true) } }
     override func rightMouseUp(with e:NSEvent) { if focused { hid.pointer(button:2,down:false) } }
     override func scrollWheel(with e:NSEvent) {
-        if focused { let d = e.scrollingDeltaY; if d != 0 { hid.pointer(wheel: Int(d.rounded(.awayFromZero))) } }
+        guard focused else { return }
+        let wheel = Self.whole(Double(e.scrollingDeltaY)*InputPreferences.scroll,&remainderScroll)
+        if wheel != 0 { hid.pointer(wheel:wheel) }
     }
 }
 
@@ -299,17 +334,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var window: NSWindow!
     var hid: HID!
     var pad: Pad!
-    private var normalContent: NSView!
-    private var fullScreenPad: Pad?
-    private var fullScreenTransition = false
+    private var immersiveWindow: ImmersiveWindow?
+    private var savedPresentation: NSApplication.PresentationOptions?
+    private var settingsWindow: NSWindow?
+    private let mouseSlider = NSSlider(value:InputPreferences.defaultMouse,minValue:0.05,maxValue:2,target:nil,action:nil)
+    private let scrollSlider = NSSlider(value:InputPreferences.defaultScroll,minValue:0.01,maxValue:2,target:nil,action:nil)
+    private let mouseValue = NSTextField(labelWithString:"")
+    private let scrollValue = NSTextField(labelWithString:"")
     let status = NSTextField(wrappingLabelWithString: "Bluetooth initializing…")
     func applicationDidFinishLaunching(_ notification: Notification) {
+        InputPreferences.register()
         hid = HID()
         pad = Pad(hid:hid)
+        pad.onSettings = { [weak self] in self?.showSettings() }
         window = NSWindow(contentRect:NSRect(x:0,y:0,width:640,height:430),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         window.title = "iPhoneRemote"; window.minSize = NSSize(width:480,height:340); window.delegate = self
-        window.collectionBehavior.insert(.fullScreenPrimary)
-        let root = NSView(); normalContent = root; window.contentView = root
+        window.collectionBehavior.insert(.fullScreenNone)
+        let root = NSView(); window.contentView = root
         let title = NSTextField(labelWithString:"iPhoneRemote"); title.font = .systemFont(ofSize:28,weight:.bold)
         let subtitle = NSTextField(wrappingLabelWithString:"Bluetooth keyboard and mouse · No iPhone app required")
         subtitle.textColor = .secondaryLabelColor
@@ -342,67 +383,118 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.status.stringValue = text
         }
         let menu = NSMenu(); let item = NSMenuItem(); menu.addItem(item)
-        let appMenu = NSMenu(); appMenu.addItem(withTitle:"Quit iPhoneRemote",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q"); item.submenu = appMenu
+        let appMenu = NSMenu()
+        let settingsItem = NSMenuItem(title:"Settings…",action:#selector(showSettings),keyEquivalent:",")
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle:"Quit iPhoneRemote",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
+        item.submenu = appMenu
         NSApp.mainMenu = menu
         window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true)
     }
     @objc func togglePadFullScreen() {
-        guard !fullScreenTransition else { return }
-        window.makeFirstResponder(nil)
-        hid.release()
-        window.toggleFullScreen(nil)
-    }
-    func windowWillEnterFullScreen(_ notification: Notification) {
-        fullScreenTransition = true
-        window.makeFirstResponder(nil)
-        hid.release()
-        let root = NSView()
-        let largePad = Pad(hid: hid)
+        if immersiveWindow != nil { exitImmersive(); return }
+        guard let screen = window.screen ?? NSScreen.main else { return }
+        window.makeFirstResponder(nil); hid.release()
+        let full = ImmersiveWindow(contentRect:screen.frame,styleMask:[.borderless],backing:.buffered,defer:false,screen:screen)
+        full.isReleasedWhenClosed = false
+        full.setFrame(screen.frame,display:true)
+        full.collectionBehavior = [.moveToActiveSpace]
+        full.acceptsMouseMovedEvents = true
+        full.delegate = self
+        let largePad = Pad(hid:hid)
         largePad.isFullScreenPad = true
-        largePad.onEscape = { [weak self] in self?.togglePadFullScreen() }
-        largePad.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(largePad)
+        largePad.onExit = { [weak self] in self?.exitImmersive() }
+        largePad.onSettings = { [weak self] in self?.showSettings() }
+        full.contentView = largePad
+        immersiveWindow = full
+        savedPresentation = NSApp.presentationOptions
+        NSApp.presentationOptions = [.hideDock,.hideMenuBar]
+        full.makeKeyAndOrderFront(nil)
+        full.makeFirstResponder(largePad)
+    }
+    private func exitImmersive(restoreMain:Bool = true) {
+        guard let full = immersiveWindow else { return }
+        immersiveWindow = nil
+        full.makeFirstResponder(nil); hid.release()
+        NSApp.presentationOptions = savedPresentation ?? []
+        savedPresentation = nil
+        full.orderOut(nil); full.close()
+        if restoreMain { window.makeKeyAndOrderFront(nil); window.makeFirstResponder(nil) }
+    }
+    @objc func showSettings() {
+        exitImmersive()
+        window.makeFirstResponder(nil); hid.release()
+        if let settings = settingsWindow {
+            refreshSettings(); settings.makeKeyAndOrderFront(nil); return
+        }
+        let settings = NSWindow(contentRect:NSRect(x:0,y:0,width:450,height:260),styleMask:[.titled,.closable],backing:.buffered,defer:false)
+        settings.title = "iPhoneRemote Settings"; settings.isReleasedWhenClosed = false
+        let root = NSView(); settings.contentView = root
+        let heading = NSTextField(labelWithString:"Control Pad")
+        heading.font = .systemFont(ofSize:21,weight:.semibold)
+        let description = NSTextField(wrappingLabelWithString:"Change pointer and scroll speed. Preferences are saved automatically.")
+        description.textColor = .secondaryLabelColor
+        mouseSlider.target = self; mouseSlider.action = #selector(saveSettings); mouseSlider.isContinuous = true
+        scrollSlider.target = self; scrollSlider.action = #selector(saveSettings); scrollSlider.isContinuous = true
+        mouseValue.alignment = .right; scrollValue.alignment = .right
+        let mouseLabel = NSTextField(labelWithString:"Mouse sensitivity")
+        let scrollLabel = NSTextField(labelWithString:"Scrolling speed")
+        let mouseRow = NSStackView(views:[mouseLabel,mouseSlider,mouseValue])
+        let scrollRow = NSStackView(views:[scrollLabel,scrollSlider,scrollValue])
+        for row in [mouseRow,scrollRow] { row.orientation = .horizontal; row.spacing = 12; row.alignment = .centerY }
+        for label in [mouseLabel,scrollLabel] { label.widthAnchor.constraint(equalToConstant:115).isActive = true }
+        for label in [mouseValue,scrollValue] { label.widthAnchor.constraint(equalToConstant:50).isActive = true }
+        let reset = NSButton(title:"Restore Defaults",target:self,action:#selector(resetSettings))
+        let done = NSButton(title:"Done",target:self,action:#selector(closeSettings))
+        done.keyEquivalent = "\r"
+        let buttons = NSStackView(views:[reset,done]); buttons.orientation = .horizontal; buttons.spacing = 8
+        let stack = NSStackView(views:[heading,description,mouseRow,scrollRow,buttons])
+        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 16
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(stack)
         NSLayoutConstraint.activate([
-            largePad.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            largePad.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            largePad.topAnchor.constraint(equalTo: root.topAnchor),
-            largePad.bottomAnchor.constraint(equalTo: root.bottomAnchor)
+            stack.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:22),
+            stack.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-22),
+            stack.topAnchor.constraint(equalTo:root.topAnchor,constant:22),
+            description.widthAnchor.constraint(equalTo:stack.widthAnchor),
+            mouseRow.widthAnchor.constraint(equalTo:stack.widthAnchor),
+            scrollRow.widthAnchor.constraint(equalTo:stack.widthAnchor)
         ])
-        fullScreenPad = largePad
-        window.contentView = root
+        settingsWindow = settings
+        refreshSettings(); settings.center(); settings.makeKeyAndOrderFront(nil)
     }
-    func windowDidEnterFullScreen(_ notification: Notification) {
-        fullScreenTransition = false
-        window.makeFirstResponder(fullScreenPad)
+    private func refreshSettings() {
+        mouseSlider.doubleValue = InputPreferences.mouse
+        scrollSlider.doubleValue = InputPreferences.scroll
+        mouseValue.stringValue = "\(Int((mouseSlider.doubleValue * 100).rounded()))%"
+        scrollValue.stringValue = "\(Int((scrollSlider.doubleValue * 100).rounded()))%"
     }
-    func windowWillExitFullScreen(_ notification: Notification) {
-        fullScreenTransition = true
-        window.makeFirstResponder(nil)
-        hid.release()
+    @objc func saveSettings() {
+        UserDefaults.standard.set(mouseSlider.doubleValue,forKey:InputPreferences.mouseKey)
+        UserDefaults.standard.set(scrollSlider.doubleValue,forKey:InputPreferences.scrollKey)
+        refreshSettings()
     }
-    private func restoreNormalPad() {
-        window.makeFirstResponder(nil)
-        hid.release()
-        window.contentView = normalContent
-        fullScreenPad = nil
-        fullScreenTransition = false
-        window.makeFirstResponder(nil)
+    @objc func resetSettings() {
+        UserDefaults.standard.set(InputPreferences.defaultMouse,forKey:InputPreferences.mouseKey)
+        UserDefaults.standard.set(InputPreferences.defaultScroll,forKey:InputPreferences.scrollKey)
+        refreshSettings()
     }
-    func windowDidExitFullScreen(_ notification: Notification) {
-        restoreNormalPad()
+    @objc func closeSettings() {
+        settingsWindow?.orderOut(nil); window.makeKeyAndOrderFront(nil)
     }
-    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
-        restoreNormalPad()
-    }
-    func windowDidFailToExitFullScreen(_ window: NSWindow) {
-        fullScreenTransition = false
-        window.makeFirstResponder(fullScreenPad)
+    func applicationDidResignActive(_ notification:Notification) {
+        exitImmersive(restoreMain:false); hid.release()
     }
     @objc func startPairing() { hid.start() }
     @objc func stopPairing() { window.makeFirstResponder(nil); hid.stop() }
-    func windowDidResignKey(_ notification: Notification) { window.makeFirstResponder(nil); hid.release() }
+    func windowDidResignKey(_ notification: Notification) {
+        if let old = notification.object as? NSWindow { old.makeFirstResponder(nil) }
+        hid.release()
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication) -> Bool { true }
-    func applicationWillTerminate(_ notification:Notification) { hid.stop() }
+    func applicationWillTerminate(_ notification:Notification) { exitImmersive(restoreMain:false); hid.stop() }
 }
 
 let app = NSApplication.shared
