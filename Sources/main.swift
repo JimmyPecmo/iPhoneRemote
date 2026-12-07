@@ -144,7 +144,7 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
         switch peripheral.state {
         case .poweredOn: if enabled { publish() } else { status?("Bluetooth ready. Click Start pairing.") }
         case .unauthorized: status?("Allow Bluetooth access in System Settings.")
-        case .poweredOff: published = false; publishing = false; pendingServices.removeAll(); active = nil; subscribers.removeAll(); queue.removeAll(); status?("Bluetooth is off.")
+        case .poweredOff: published = false; publishing = false; pendingServices.removeAll(); active = nil; subscribers.removeAll(); queue.removeAll(); cancelTyping(); connectionChanged?(); status?("Bluetooth is off.")
         case .unsupported: status?("Bluetooth LE peripheral mode unavailable.")
         default: status?("Bluetooth initializing…")
         }
@@ -364,19 +364,22 @@ final class Pad: NSView {
     private var scrollTimer: Timer?
     private var cursorLocked = false
     private var cursorHidden = false
+    private var captureAttempted = false
     var isControlling: Bool { focused && window?.isKeyWindow == true }
     private func resetMotion() {
         remainderX = 0; remainderY = 0; remainderScroll = 0
         scrollTimer?.invalidate(); scrollTimer = nil
     }
     func beginCapture() {
-        guard isControlling else { return }
-        if InputPreferences.lock && !cursorLocked { cursorLocked = CGAssociateMouseAndMouseCursorPosition(0) == .success }
-        if InputPreferences.hide && !cursorHidden { NSCursor.hide(); cursorHidden = true }
+        guard isControlling, !captureAttempted else { return }
+        captureAttempted = true
+        if InputPreferences.lock { cursorLocked = CGAssociateMouseAndMouseCursorPosition(0) == .success }
+        if InputPreferences.hide && (cursorLocked || !InputPreferences.lock) { NSCursor.hide(); cursorHidden = true }
     }
     func endCapture() {
         if cursorLocked { _ = CGAssociateMouseAndMouseCursorPosition(1); cursorLocked = false }
         if cursorHidden { NSCursor.unhide(); cursorHidden = false }
+        captureAttempted = false
         resetMotion()
     }
     deinit { endCapture() }
@@ -465,10 +468,13 @@ final class Pad: NSView {
         if dx != 0 || dy != 0 { hid.pointer(dx:dx,dy:dy) }
     }
     override func mouseMoved(with e:NSEvent) { motion(e) }
+    override func mouseExited(with e:NSEvent) {
+        if !cursorLocked { endCapture(); hid.release(); window?.makeFirstResponder(nil) }
+    }
     override func mouseDragged(with e:NSEvent) { motion(e) }
     override func rightMouseDragged(with e:NSEvent) { motion(e) }
     override func mouseDown(with e:NSEvent) {
-        if !focused || (!cursorLocked && InputPreferences.lock) {
+        if !focused || !captureAttempted {
             window?.makeFirstResponder(self); beginCapture(); return
         }
         beginCapture()
@@ -480,6 +486,7 @@ final class Pad: NSView {
     override func scrollWheel(with e:NSEvent) {
         guard isControlling, hid.connected else { return }
         if !InputPreferences.momentum && !e.momentumPhase.isEmpty { return }
+        if e.phase.contains(.began) && abs(remainderScroll) < 1 { remainderScroll = 0 }
         // Precise trackpad deltas are pixels, ordinary wheels report line ticks.
         let delta = e.hasPreciseScrollingDeltas ? Double(e.scrollingDeltaY)/4.0 : Double(e.deltaY)*10.0
         let scaled = delta * InputPreferences.scroll * (InputPreferences.natural ? 1.0 : -1.0)
@@ -491,7 +498,6 @@ final class Pad: NSView {
             scrollTimer = t
             RunLoop.main.add(t,forMode:.common)
         }
-        drainScroll()
     }
 }
 
@@ -575,7 +581,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true)
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching:.systemDefined) { [weak self] event in
             guard let self = self else { return event }
-            let current = (self.immersiveWindow?.contentView as? Pad) ?? self.pad
+            let current: Pad? = (self.immersiveWindow?.contentView as? Pad) ?? self.pad
             return current?.systemKey(event) == true ? nil : event
         }
         hid.connectionChanged = { [weak self] in self?.refreshMenuBar() }
@@ -740,9 +746,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let value = NSPasteboard.general.string(forType:.string), !value.isEmpty else { status.stringValue = "The clipboard contains no plain text."; return }
         let text = String(value.prefix(2000))
         let strokes = ClipboardKeys.encode(text,layout:InputPreferences.layout)
+        guard !strokes.isEmpty else { status.stringValue = "No clipboard characters can be typed in the chosen layout."; return }
+        let skipped = text.count-strokes.count
         let alert = NSAlert()
         alert.messageText = "Type clipboard into your iPhone?"
-        alert.informativeText = "Will send \(strokes.count) supported characters to the focused field on your iPhone. Unsupported characters are skipped. Maximum 2,000 characters. Make sure the destination is correct."
+        alert.informativeText = "Will send \(strokes.count) supported characters to the focused field on your iPhone. Unsupported characters skipped: \(skipped). Maximum 2,000 characters. Make sure the destination is correct."
         alert.addButton(withTitle:"Type"); alert.addButton(withTitle:"Cancel")
         if alert.runModal() == .alertFirstButtonReturn {
             window.makeKeyAndOrderFront(nil); window.makeFirstResponder(pad)
@@ -763,8 +771,26 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 }
 
-let app = NSApplication.shared
-let delegate = App()
-app.delegate = delegate
-app.setActivationPolicy(.regular)
-app.run()
+// The hosted Intel runner can exercise the pure input encoding code before cross-compilation.
+if CommandLine.arguments.contains("--self-test") {
+    func expect(_ condition: @autoclosure () -> Bool,_ label:String) {
+        if !condition() { fatalError("Self-test failed: " + label) }
+    }
+    let us = ClipboardKeys.encode("aA1!\n",layout:0)
+    expect(us.count == 5,"US text length")
+    expect(us[0].0 == 4 && us[0].1 == 0 && us[1].0 == 4 && us[1].1 == 2,"US case")
+    expect(us[2].0 == 30 && us[3].1 == 2 && us[4].0 == 40,"US symbols")
+    let de = ClipboardKeys.encode("yz",layout:2)
+    expect(de.count == 2 && de[0].0 == 29 && de[1].0 == 28,"German Y/Z")
+    let fr = ClipboardKeys.encode("aqwz1",layout:3)
+    expect(fr.count == 5 && fr[0].0 == 20 && fr[1].0 == 4 && fr[4].1 == 2,"French AZERTY")
+    expect(ClipboardKeys.encode("🙂",layout:0).isEmpty,"Unsupported characters")
+    expect(HID.keyMap[53] == 41,"Escape usage")
+    print("iPhoneRemote input encoding self-tests passed")
+} else {
+    let app = NSApplication.shared
+    let delegate = App()
+    app.delegate = delegate
+    app.setActivationPolicy(.regular)
+    app.run()
+}
