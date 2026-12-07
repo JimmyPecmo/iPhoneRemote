@@ -1,0 +1,44 @@
+name: Build iPhoneRemote
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=dist/iPhoneRemote.app
+          mkdir -p "$APP/Contents/MacOS"
+          xcrun swiftc -swift-version 5 -O -target arm64-apple-macos14.0 Sources/main.swift -framework AppKit -framework CoreBluetooth -o "$APP/Contents/MacOS/iPhoneRemote"
+          cat > "$APP/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleExecutable</key><string>iPhoneRemote</string>
+          <key>CFBundleIdentifier</key><string>com.jimmypecmo.iPhoneRemote</string>
+          <key>CFBundleName</key><string>iPhoneRemote</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleShortVersionString</key><string>0.1.0</string>
+          <key>CFBundleVersion</key><string>1</string>
+          <key>LSMinimumSystemVersion</key><string>14.0</string>
+          <key>NSBluetoothAlwaysUsageDescription</key><string>Advertise a Bluetooth keyboard and mouse to your paired iPhone.</string>
+          <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          PLIST
+          plutil -lint "$APP/Contents/Info.plist"
+          codesign --force --sign - "$APP"
+          codesign --verify --strict "$APP"
+          file "$APP/Contents/MacOS/iPhoneRemote"
+          ditto -c -k --keepParent "$APP" dist/iPhoneRemote.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iPhoneRemote-AppleSilicon
+          path: dist/iPhoneRemote.zip
+          if-no-files-found: error
