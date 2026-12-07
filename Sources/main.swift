@@ -1,5 +1,6 @@
 import AppKit
 import CoreBluetooth
+import CoreGraphics
 
 // A foreground-only Bluetooth LE HID peripheral. No global event taps.
 final class HID: NSObject, CBPeripheralManagerDelegate {
@@ -7,6 +8,14 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
     private var manager: CBPeripheralManager!
     private var keyboard: CBMutableCharacteristic!
     private var mouse: CBMutableCharacteristic!
+    private var consumer: CBMutableCharacteristic!
+    private var consumerUsage: UInt16 = 0
+    private var allowNewCentral = false
+    private var typingTimer: Timer?
+    private var typingBuffer: [(UInt8,UInt8)] = []
+    var connected: Bool { active != nil }
+    var canSendWheel: Bool { connected && queue.count < 3 }
+    var connectionChanged: (() -> Void)?
     private var output: CBMutableCharacteristic!
     private var control: CBMutableCharacteristic!
     private var mode: CBMutableCharacteristic!
@@ -34,7 +43,8 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
         c.descriptors = [CBMutableDescriptor(type: uuid("2908"), value: Data([id, input ? 1 : 2]))]
         return c
     }
-    func start() {
+    func start(manual: Bool = true) {
+        if manual { allowNewCentral = true }
         if publishing { status?("Bluetooth service registration is in progress…"); return }
         if manager.isAdvertising { status?("Advertising — look for iPhoneRemote or your Mac’s Bluetooth name in iPhone AssistiveTouch devices."); return }
         if active != nil { status?("A Bluetooth device is already subscribed. Click Stop to reset."); return }
@@ -67,6 +77,7 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
         pendingServices.removeAll()
         attempt += 1
         active = nil
+        connectionChanged?()
         subscribers.removeAll()
         queue.removeAll()
         status?("Stopped. Click Start pairing to advertise again.")
@@ -77,6 +88,7 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
         manager.removeAllServices()
         keyboard = report(1, input: true)
         mouse = report(2, input: true)
+        consumer = report(3, input: true)
         output = report(1, input: false)
         // Keyboard: modifiers, reserved byte, six key usages, LED output.
         // Mouse: three buttons, relative X/Y and vertical wheel.
@@ -92,14 +104,18 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
             0x05,0x09,0x19,0x01,0x29,0x03,0x15,0x00,0x25,0x01,
             0x75,0x01,0x95,0x03,0x81,0x02,0x75,0x05,0x95,0x01,0x81,0x01,
             0x05,0x01,0x09,0x30,0x09,0x31,0x09,0x38,0x15,0x81,0x25,0x7F,
-            0x75,0x08,0x95,0x03,0x81,0x06,0xC0,0xC0
+            0x75,0x08,0x95,0x03,0x81,0x06,0xC0,0xC0,
+            // Consumer controls: one 16-bit usage; zero releases.
+            0x05,0x0C,0x09,0x01,0xA1,0x01,0x85,0x03,
+            0x15,0x00,0x26,0xFF,0x03,0x19,0x00,0x2A,0xFF,0x03,
+            0x75,0x10,0x95,0x01,0x81,0x00,0xC0
         ]
         let reportMap = CBMutableCharacteristic(type: uuid("2A4B"), properties: .read, value: Data(map), permissions: .readEncryptionRequired)
         let info = CBMutableCharacteristic(type: uuid("2A4A"), properties: .read, value: Data([0x11,0x01,0,2]), permissions: .readable)
         mode = CBMutableCharacteristic(type: uuid("2A4E"), properties: [.read,.writeWithoutResponse], value: nil, permissions: [.readable,.writeable])
         control = CBMutableCharacteristic(type: uuid("2A4C"), properties: .writeWithoutResponse, value: nil, permissions: .writeEncryptionRequired)
         let service = CBMutableService(type: uuid("00001812-0000-1000-8000-00805F9B34FB"), primary: true)
-        service.characteristics = [info, reportMap, mode, control, keyboard, output, mouse]
+        service.characteristics = [info, reportMap, mode, control, keyboard, output, mouse, consumer]
         let deviceInfo = CBMutableService(type: uuid("0000180A-0000-1000-8000-00805F9B34FB"), primary: true)
         let manufacturer = CBMutableCharacteristic(type: uuid("2A29"), properties: .read, value: Data("iPhoneRemote".utf8), permissions: .readable)
         let pnp = CBMutableCharacteristic(type: uuid("2A50"), properties: .read, value: Data([2,0,0,0,0,1,0]), permissions: .readable)
@@ -150,12 +166,16 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
         } else { status?("Advertising active. Pair in iPhone Bluetooth or AssistiveTouch > Devices > Bluetooth Devices.") }
     }
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
-        guard enabled, characteristic === keyboard || characteristic === mouse else { return }
+        guard enabled, characteristic === keyboard || characteristic === mouse || characteristic === consumer else { return }
+        if !allowNewCentral, let remembered = UserDefaults.standard.string(forKey: "pairedCentral"), remembered != central.identifier.uuidString { return }
         if let active = active, active.identifier != central.identifier { return }
         active = central
+        allowNewCentral = false
+        UserDefaults.standard.set(central.identifier.uuidString, forKey: "pairedCentral")
+        connectionChanged?()
         subscribers.insert(central.identifier)
         if let c = characteristic as? CBMutableCharacteristic {
-            _ = manager.updateValue(Data(repeating: 0, count: c === keyboard ? 8 : 4), for: c, onSubscribedCentrals: [central])
+            _ = manager.updateValue(Data(repeating: 0, count: c === keyboard ? 8 : (c === consumer ? 2 : 4)), for: c, onSubscribedCentrals: [central])
         }
         manager.stopAdvertising()
         status?("Paired — click the control pad to send input.")
@@ -163,15 +183,19 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
         guard active?.identifier == central.identifier else { return }
         if keyboard.subscribedCentrals?.contains(where: { $0.identifier == central.identifier }) != true &&
-            mouse.subscribedCentrals?.contains(where: { $0.identifier == central.identifier }) != true {
+            mouse.subscribedCentrals?.contains(where: { $0.identifier == central.identifier }) != true &&
+            consumer.subscribedCentrals?.contains(where: { $0.identifier == central.identifier }) != true {
             active = nil; subscribers.removeAll(); queue.removeAll(); keys.removeAll(); buttons = 0; modifier = 0
-            if enabled { manager.startAdvertising([CBAdvertisementDataLocalNameKey: "iPhoneRemote", CBAdvertisementDataServiceUUIDsKey: [uuid("1812")]]) }
+            consumerUsage = 0; cancelTyping(); connectionChanged?()
+            if enabled && InputPreferences.autoReconnect { advertise(); status?("Disconnected — advertising for your paired iPhone.") }
+            else { status?("Disconnected — click Start pairing.") }
         }
     }
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
         let value: Data
         if request.characteristic === keyboard { value = keyboardData() }
         else if request.characteristic === mouse { value = Data([buttons,0,0,0]) }
+        else if request.characteristic === consumer { value = consumerData(consumerUsage) }
         else if request.characteristic === mode { value = Data([1]) }
         else if request.characteristic === output { value = Data([0]) }
         else { peripheral.respond(to: request, withResult: .attributeNotFound); return }
@@ -191,7 +215,7 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
         queue.append((data,c))
         if queue.count > 96 {
             // Keep final key and button state so no key gets stuck.
-            queue = [(keyboardData(),keyboard),(Data([buttons,0,0,0]),mouse)]
+            queue = [(keyboardData(),keyboard),(Data([buttons,0,0,0]),mouse),(consumerData(consumerUsage),consumer)]
         }
     }
     func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
@@ -206,7 +230,39 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
         usages += Array(repeating: 0, count: 6-usages.count)
         return Data([modifier,0] + usages)
     }
+    private func consumerData(_ usage: UInt16) -> Data { Data([UInt8(truncatingIfNeeded:usage),UInt8(truncatingIfNeeded:usage >> 8)]) }
+    func consumerKey(_ usage: UInt16, down: Bool) {
+        guard connected else { return }
+        if down { consumerUsage = usage }
+        else if consumerUsage == usage { consumerUsage = 0 }
+        send(consumerData(consumerUsage),consumer)
+    }
+    func consumerPulse(_ usage: UInt16) {
+        consumerKey(usage,down:true)
+        consumerKey(usage,down:false)
+    }
+    func chord(_ usage: UInt8, modifier mods: UInt8) {
+        release()
+        send(Data([mods,0,usage,0,0,0,0,0]),keyboard)
+        send(Data(repeating:0,count:8),keyboard)
+    }
+    func cancelTyping() { typingTimer?.invalidate(); typingTimer = nil; typingBuffer.removeAll() }
+    func typeText(_ strokes: [(UInt8,UInt8)]) {
+        guard connected, !strokes.isEmpty else { return }
+        release()
+        typingBuffer = strokes
+        let timer = Timer(timeInterval:0.035,repeats:true) { [weak self] timer in
+            guard let self = self, self.connected, !self.typingBuffer.isEmpty else { timer.invalidate(); self?.typingTimer = nil; return }
+            guard self.queue.count < 4 else { return }
+            let stroke = self.typingBuffer.removeFirst()
+            self.send(Data([stroke.1,0,stroke.0,0,0,0,0,0]),self.keyboard)
+            self.send(Data(repeating:0,count:8),self.keyboard)
+        }
+        typingTimer = timer
+        RunLoop.main.add(timer,forMode:.common)
+    }
     func key(_ event: NSEvent, down: Bool) {
+        if down { cancelTyping() }
         guard let usage = Self.keyMap[event.keyCode] else { return }
         if down { keys.insert(usage) } else { keys.remove(usage) }
         send(keyboardData(),keyboard)
@@ -222,11 +278,15 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
         send(Data([buttons,byte(dx),byte(dy),byte(wheel)]),mouse)
     }
     func release() {
-        keys.removeAll(); modifier = 0; buttons = 0
+        cancelTyping()
+        keys.removeAll(); modifier = 0; buttons = 0; consumerUsage = 0
+        // Drop stale queued motion before sending neutral state.
+        queue.removeAll()
         send(keyboardData(), keyboard); pointer()
+        send(consumerData(0),consumer)
     }
     static let keyMap: [UInt16:UInt8] = [
-        0:4,1:22,2:7,3:9,4:11,5:10,6:29,7:27,8:6,9:25,11:5,12:20,13:26,14:8,15:21,16:28,17:23,
+        0:4,1:22,2:7,3:9,4:11,5:10,6:29,7:27,8:6,9:25,10:100,11:5,12:20,13:26,14:8,15:21,16:28,17:23,
         18:30,19:31,20:32,21:33,22:35,23:34,24:46,25:38,26:36,27:45,28:37,29:39,30:48,31:18,32:24,33:47,
         34:12,35:19,36:40,37:15,38:13,39:52,40:14,41:51,42:49,43:54,44:56,45:17,46:16,47:55,
         48:43,49:44,50:53,51:42,53:41,57:57,65:99,67:85,69:87,71:83,75:84,76:88,78:86,81:103,
@@ -241,9 +301,52 @@ enum InputPreferences {
     static let scrollKey = "scrollSpeed"
     static let defaultMouse = 0.30
     static let defaultScroll = 0.10
-    static func register() { UserDefaults.standard.register(defaults:[mouseKey:defaultMouse,scrollKey:defaultScroll]) }
+    static func register() { UserDefaults.standard.register(defaults:[mouseKey:defaultMouse,scrollKey:defaultScroll,"naturalScroll":true,"scrollMomentum":false,"cursorLock":true,"hideCursor":true,"autoReconnect":true,"menuBarMode":true,"mediaFunctionKeys":true,"keyboardLayout":0,"exitShortcut":0]) }
+    static var natural: Bool { UserDefaults.standard.bool(forKey:"naturalScroll") }
+    static var momentum: Bool { UserDefaults.standard.bool(forKey:"scrollMomentum") }
+    static var lock: Bool { UserDefaults.standard.bool(forKey:"cursorLock") }
+    static var hide: Bool { UserDefaults.standard.bool(forKey:"hideCursor") }
+    static var autoReconnect: Bool { UserDefaults.standard.bool(forKey:"autoReconnect") }
+    static var menuBar: Bool { UserDefaults.standard.bool(forKey:"menuBarMode") }
+    static var media: Bool { UserDefaults.standard.bool(forKey:"mediaFunctionKeys") }
+    static var layout: Int { UserDefaults.standard.integer(forKey:"keyboardLayout") }
+    static var shortcut: Int { UserDefaults.standard.integer(forKey:"exitShortcut") }
+    static var exitFlags: NSEvent.ModifierFlags { switch shortcut { case 1: return [.control,.option]; case 2: return [.shift,.option]; default: return .option } }
+    static var exitName: String { switch shortcut { case 1: return "⌃⌥ Esc"; case 2: return "⇧⌥ Esc"; default: return "⌥ Esc" } }
     static var mouse: Double { UserDefaults.standard.double(forKey:mouseKey) }
     static var scroll: Double { UserDefaults.standard.double(forKey:scrollKey) }
+}
+enum ClipboardKeys {
+    static func encode(_ text:String,layout:Int) -> [(UInt8,UInt8)] {
+        var table: [Character:(UInt8,UInt8)] = [:]
+        func row(_ chars:String,_ codes:[UInt8],_ mods:UInt8 = 0) {
+            for (ch,code) in zip(chars,codes) { table[ch] = (code,mods) }
+        }
+        let letters = Array(4...29).map { UInt8($0) }
+        var alpha = "abcdefghijklmnopqrstuvwxyz"
+        if layout == 2 { alpha = "abcdefghijklmnopqrstuvwxzy" }
+        if layout == 3 { alpha = "qbcdefghijkl,noparstuvzxyw" }
+        row(alpha,letters)
+        row(alpha.uppercased(),letters,2)
+        row("1234567890",Array(30...39).map { UInt8($0) },layout == 3 ? 2 : 0)
+        table[" "] = (44,0); table["\n"] = (40,0); table["\r"] = (40,0); table["\t"] = (43,0)
+        if layout == 3 {
+            row("&é\"'(-è_çà",Array(30...39).map { UInt8($0) })
+            row(",;:!",[16,54,55,56]); row("?./§",[16,54,55,56],2)
+            table["m"] = (51,0); table["M"] = (51,2)
+        } else if layout == 2 {
+            row("!\"§$%&/()=",Array(30...39).map { UInt8($0) },2)
+            row("ßü+öä#,. -",[45,47,48,51,52,49,54,55,44,56])
+            row("?Ü*ÖÄ';:_",[45,47,48,51,52,49,54,55,56],2)
+            table["@"] = (20,64); table["€"] = (8,64)
+        } else {
+            row(layout == 1 ? "!\"£$%^&*()" : "!@#$%^&*()",Array(30...39).map { UInt8($0) },2)
+            row("-=[]\\;',./`",[45,46,47,48,49,51,52,54,55,56,53])
+            row("_+{}|:\"<>?~",[45,46,47,48,49,51,52,54,55,56,53],2)
+            if layout == 1 { table["@"] = (52,2); table["#"] = (50,0); table["~"] = (50,2); table["\""] = (31,2) }
+        }
+        return text.compactMap { table[$0] }
+    }
 }
 final class ImmersiveWindow: NSWindow {
     override var canBecomeKey: Bool { true }
@@ -258,7 +361,32 @@ final class Pad: NSView {
     private var remainderX = 0.0
     private var remainderY = 0.0
     private var remainderScroll = 0.0
-    private func resetMotion() { remainderX = 0; remainderY = 0; remainderScroll = 0 }
+    private var scrollTimer: Timer?
+    private var cursorLocked = false
+    private var cursorHidden = false
+    var isControlling: Bool { focused && window?.isKeyWindow == true }
+    private func resetMotion() {
+        remainderX = 0; remainderY = 0; remainderScroll = 0
+        scrollTimer?.invalidate(); scrollTimer = nil
+    }
+    func beginCapture() {
+        guard isControlling else { return }
+        if InputPreferences.lock && !cursorLocked { cursorLocked = CGAssociateMouseAndMouseCursorPosition(0) == .success }
+        if InputPreferences.hide && !cursorHidden { NSCursor.hide(); cursorHidden = true }
+    }
+    func endCapture() {
+        if cursorLocked { _ = CGAssociateMouseAndMouseCursorPosition(1); cursorLocked = false }
+        if cursorHidden { NSCursor.unhide(); cursorHidden = false }
+        resetMotion()
+    }
+    deinit { endCapture() }
+    private func drainScroll() {
+        guard isControlling, hid.connected else { resetMotion(); return }
+        guard abs(remainderScroll) >= 1, hid.canSendWheel else { return }
+        let step = remainderScroll > 0 ? 1 : -1
+        remainderScroll -= Double(step)
+        hid.pointer(wheel:step)
+    }
     private static func whole(_ amount: Double, _ remainder: inout Double) -> Int {
         let total = amount + remainder
         let n = Int(total.rounded(.towardZero))
@@ -270,7 +398,7 @@ final class Pad: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     override var acceptsFirstResponder: Bool { true }
     override func becomeFirstResponder() -> Bool { resetMotion(); focused = true; needsDisplay = true; return true }
-    override func resignFirstResponder() -> Bool { resetMotion(); focused = false; hid.release(); needsDisplay = true; return true }
+    override func resignFirstResponder() -> Bool { endCapture(); focused = false; hid.release(); needsDisplay = true; return true }
     override func updateTrackingAreas() {
         if let tracking = tracking { removeTrackingArea(tracking) }
         let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect,.activeInKeyWindow,.mouseMoved,.mouseEnteredAndExited], owner: self, userInfo: nil)
@@ -287,15 +415,15 @@ final class Pad: NSView {
         let s = (text as NSString).size(withAttributes: a)
         (text as NSString).draw(at: NSPoint(x:(bounds.width-s.width)/2,y:bounds.midY+8),withAttributes:a)
         let hint = isFullScreenPad
-            ? "Move • Click • Scroll • Type   |   ⌥ Esc to exit full screen   |   ⌘ , Settings"
-            : "Move • Click • Scroll • Type   |   ⌥ Esc to release"
+            ? "Move • Click • Scroll • Type   |   \(InputPreferences.exitName) to exit   |   ⌘ , Settings"
+            : "Move • Click • Scroll • Type   |   \(InputPreferences.exitName) to release"
         let b: [NSAttributedString.Key:Any] = [.font:NSFont.systemFont(ofSize: 12),.foregroundColor:NSColor.secondaryLabelColor]
         let hs = (hint as NSString).size(withAttributes:b)
         (hint as NSString).draw(at:NSPoint(x:(bounds.width-hs.width)/2,y:bounds.midY-22),withAttributes:b)
     }
     override func keyDown(with event: NSEvent) {
         let mods = event.modifierFlags.intersection([.control,.option,.shift,.command])
-        if event.keyCode == 53 && mods == .option {
+        if event.keyCode == 53 && mods == InputPreferences.exitFlags {
             hid.release()
             if let onExit = onExit { onExit() } else { window?.makeFirstResponder(nil) }
             return
@@ -303,9 +431,32 @@ final class Pad: NSView {
         if event.keyCode == 43 && mods == .command {
             hid.release(); onSettings?(); return
         }
+        if InputPreferences.media && functionKey(event,down:true) { return }
         hid.flags(event); hid.key(event,down:true)
     }
-    override func keyUp(with event: NSEvent) { hid.key(event,down:false) }
+    override func keyUp(with event: NSEvent) {
+        if InputPreferences.media && functionKey(event,down:false) { return }
+        hid.key(event,down:false)
+    }
+    private func functionKey(_ event:NSEvent, down:Bool) -> Bool {
+        // Standard F-row fallback for keyboards that send ordinary F-key events.
+        let map: [UInt16:UInt16] = [122:0x70,120:0x6F,118:0x221,98:0xB6,100:0xCD,101:0xB5,109:0xE2,103:0xEA,111:0xE9]
+        if event.keyCode == 99 {
+            if down && !event.isARepeat { hid.chord(43,modifier:8) }; return true
+        }
+        guard let usage = map[event.keyCode] else { return false }
+        if down && event.isARepeat { hid.consumerPulse(usage) } else { hid.consumerKey(usage,down:down) }
+        return true
+    }
+    func systemKey(_ event:NSEvent) -> Bool {
+        guard isControlling, InputPreferences.media, event.subtype.rawValue == 8 else { return false }
+        let key = (event.data1 >> 16) & 0xFFFF
+        let state = (event.data1 >> 8) & 0xFF
+        let usages: [Int:UInt16] = [0:0xE9,1:0xEA,2:0x6F,3:0x70,7:0xE2,16:0xCD,17:0xB5,18:0xB6,19:0xB3,20:0xB4]
+        guard let usage = usages[key], state == 0xA || state == 0xB else { return false }
+        if state == 0xA { hid.consumerPulse(usage) }
+        return true
+    }
     override func flagsChanged(with event: NSEvent) { hid.flags(event) }
     private func motion(_ e:NSEvent) {
         guard focused else { return }
@@ -317,16 +468,30 @@ final class Pad: NSView {
     override func mouseDragged(with e:NSEvent) { motion(e) }
     override func rightMouseDragged(with e:NSEvent) { motion(e) }
     override func mouseDown(with e:NSEvent) {
-        if !focused { window?.makeFirstResponder(self); return }
+        if !focused || (!cursorLocked && InputPreferences.lock) {
+            window?.makeFirstResponder(self); beginCapture(); return
+        }
+        beginCapture()
         hid.pointer(button:1,down:true)
     }
     override func mouseUp(with e:NSEvent) { if focused { hid.pointer(button:1,down:false) } }
     override func rightMouseDown(with e:NSEvent) { if focused { hid.pointer(button:2,down:true) } }
     override func rightMouseUp(with e:NSEvent) { if focused { hid.pointer(button:2,down:false) } }
     override func scrollWheel(with e:NSEvent) {
-        guard focused else { return }
-        let wheel = Self.whole(Double(e.scrollingDeltaY)*InputPreferences.scroll,&remainderScroll)
-        if wheel != 0 { hid.pointer(wheel:wheel) }
+        guard isControlling, hid.connected else { return }
+        if !InputPreferences.momentum && !e.momentumPhase.isEmpty { return }
+        // Precise trackpad deltas are pixels, ordinary wheels report line ticks.
+        let delta = e.hasPreciseScrollingDeltas ? Double(e.scrollingDeltaY)/4.0 : Double(e.deltaY)*10.0
+        let scaled = delta * InputPreferences.scroll * (InputPreferences.natural ? 1.0 : -1.0)
+        if scaled == 0 { return }
+        if remainderScroll * scaled < 0 { remainderScroll = 0 }
+        remainderScroll = max(-12,min(12,remainderScroll+scaled))
+        if scrollTimer == nil {
+            let t = Timer(timeInterval:1.0/45.0,repeats:true) { [weak self] _ in self?.drainScroll() }
+            scrollTimer = t
+            RunLoop.main.add(t,forMode:.common)
+        }
+        drainScroll()
     }
 }
 
@@ -335,6 +500,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var hid: HID!
     var pad: Pad!
     private var immersiveWindow: ImmersiveWindow?
+    private var eventMonitor: Any?
+    private var statusItem: NSStatusItem?
+    private let naturalBox = NSButton(checkboxWithTitle:"Follow Mac scroll direction",target:nil,action:nil)
+    private let momentumBox = NSButton(checkboxWithTitle:"Forward inertial scrolling",target:nil,action:nil)
+    private let lockBox = NSButton(checkboxWithTitle:"Lock Mac cursor",target:nil,action:nil)
+    private let hideBox = NSButton(checkboxWithTitle:"Hide Mac cursor",target:nil,action:nil)
+    private let reconnectBox = NSButton(checkboxWithTitle:"Reconnect automatically",target:nil,action:nil)
+    private let menuBox = NSButton(checkboxWithTitle:"Keep menu bar icon",target:nil,action:nil)
+    private let mediaBox = NSButton(checkboxWithTitle:"Forward media / F-row actions",target:nil,action:nil)
+    private let layoutPopup = NSPopUpButton(frame:.zero,pullsDown:false)
+    private let shortcutPopup = NSPopUpButton(frame:.zero,pullsDown:false)
     private var savedPresentation: NSApplication.PresentationOptions?
     private var settingsWindow: NSWindow?
     private let mouseSlider = NSSlider(value:InputPreferences.defaultMouse,minValue:0.05,maxValue:2,target:nil,action:nil)
@@ -347,7 +523,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hid = HID()
         pad = Pad(hid:hid)
         pad.onSettings = { [weak self] in self?.showSettings() }
-        window = NSWindow(contentRect:NSRect(x:0,y:0,width:640,height:430),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+        window = NSWindow(contentRect:NSRect(x:0,y:0,width:680,height:490),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+        window.isReleasedWhenClosed = false
+        window.acceptsMouseMovedEvents = true
         window.title = "iPhoneRemote"; window.minSize = NSSize(width:480,height:340); window.delegate = self
         window.collectionBehavior.insert(.fullScreenNone)
         let root = NSView(); window.contentView = root
@@ -360,10 +538,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let start = NSButton(title:"Start pairing",target:self,action:#selector(startPairing))
         let stop = NSButton(title:"Stop",target:self,action:#selector(stopPairing))
         let fullScreen = NSButton(title:"Full Screen Control Pad",target:self,action:#selector(togglePadFullScreen))
+        let paste = NSButton(title:"Type Clipboard",target:self,action:#selector(typeClipboard))
+        let actions = NSButton(title:"Quick Actions",target:self,action:#selector(showActions(_:)))
         let buttons = NSStackView(views:[start,stop,fullScreen]); buttons.orientation = .horizontal; buttons.spacing = 8
         let instructions = NSTextField(wrappingLabelWithString:"On iPhone, open Settings > Accessibility > Touch > AssistiveTouch and enable it for mouse input. Pair in Bluetooth settings.")
         instructions.textColor = .secondaryLabelColor
-        let stack = NSStackView(views:[title,subtitle,status,buttons,pad,instructions])
+        let extras = NSStackView(views:[actions,paste]); extras.orientation = .horizontal; extras.spacing = 8
+        let stack = NSStackView(views:[title,subtitle,status,buttons,extras,pad,instructions])
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
@@ -392,6 +573,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.submenu = appMenu
         NSApp.mainMenu = menu
         window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true)
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching:.systemDefined) { [weak self] event in
+            guard let self = self else { return event }
+            let current = (self.immersiveWindow?.contentView as? Pad) ?? self.pad
+            return current?.systemKey(event) == true ? nil : event
+        }
+        hid.connectionChanged = { [weak self] in self?.refreshMenuBar() }
+        refreshMenuBar()
+        if InputPreferences.autoReconnect && UserDefaults.standard.string(forKey:"pairedCentral") != nil { hid.start(manual:false) }
     }
     @objc func togglePadFullScreen() {
         if immersiveWindow != nil { exitImmersive(); return }
@@ -413,10 +602,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.presentationOptions = [.hideDock,.hideMenuBar]
         full.makeKeyAndOrderFront(nil)
         full.makeFirstResponder(largePad)
+        largePad.beginCapture()
     }
     private func exitImmersive(restoreMain:Bool = true) {
         guard let full = immersiveWindow else { return }
         immersiveWindow = nil
+        (full.contentView as? Pad)?.endCapture()
         full.makeFirstResponder(nil); hid.release()
         NSApp.presentationOptions = savedPresentation ?? []
         savedPresentation = nil
@@ -429,7 +620,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let settings = settingsWindow {
             refreshSettings(); settings.makeKeyAndOrderFront(nil); return
         }
-        let settings = NSWindow(contentRect:NSRect(x:0,y:0,width:450,height:260),styleMask:[.titled,.closable],backing:.buffered,defer:false)
+        let settings = NSWindow(contentRect:NSRect(x:0,y:0,width:490,height:580),styleMask:[.titled,.closable],backing:.buffered,defer:false)
         settings.title = "iPhoneRemote Settings"; settings.isReleasedWhenClosed = false
         let root = NSView(); settings.contentView = root
         let heading = NSTextField(labelWithString:"Control Pad")
@@ -450,8 +641,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let done = NSButton(title:"Done",target:self,action:#selector(closeSettings))
         done.keyEquivalent = "\r"
         let buttons = NSStackView(views:[reset,done]); buttons.orientation = .horizontal; buttons.spacing = 8
-        let stack = NSStackView(views:[heading,description,mouseRow,scrollRow,buttons])
-        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 16
+        let checks = [naturalBox,momentumBox,lockBox,hideBox,reconnectBox,menuBox,mediaBox]
+        for check in checks { check.target = self; check.action = #selector(saveSettings) }
+        layoutPopup.addItems(withTitles:["US ANSI","UK","German QWERTZ","French AZERTY"])
+        shortcutPopup.addItems(withTitles:["Option + Escape","Control + Option + Escape","Shift + Option + Escape"])
+        for popup in [layoutPopup,shortcutPopup] { popup.target = self; popup.action = #selector(saveSettings) }
+        let layoutRow = NSStackView(views:[NSTextField(labelWithString:"iPhone keyboard layout (clipboard)"),layoutPopup])
+        let shortcutRow = NSStackView(views:[NSTextField(labelWithString:"Exit shortcut"),shortcutPopup])
+        for row in [layoutRow,shortcutRow] { row.orientation = .horizontal; row.spacing = 12; row.alignment = .centerY }
+        let stack = NSStackView(views:[heading,description,mouseRow,scrollRow]+checks+[layoutRow,shortcutRow,buttons])
+        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 9
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -470,22 +669,85 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         scrollSlider.doubleValue = InputPreferences.scroll
         mouseValue.stringValue = "\(Int((mouseSlider.doubleValue * 100).rounded()))%"
         scrollValue.stringValue = "\(Int((scrollSlider.doubleValue * 100).rounded()))%"
+        for (box,value) in [(naturalBox,InputPreferences.natural),(momentumBox,InputPreferences.momentum),(lockBox,InputPreferences.lock),(hideBox,InputPreferences.hide),(reconnectBox,InputPreferences.autoReconnect),(menuBox,InputPreferences.menuBar),(mediaBox,InputPreferences.media)] { box.state = value ? .on : .off }
+        layoutPopup.selectItem(at:max(0,min(3,InputPreferences.layout)))
+        shortcutPopup.selectItem(at:max(0,min(2,InputPreferences.shortcut)))
     }
     @objc func saveSettings() {
         UserDefaults.standard.set(mouseSlider.doubleValue,forKey:InputPreferences.mouseKey)
         UserDefaults.standard.set(scrollSlider.doubleValue,forKey:InputPreferences.scrollKey)
-        refreshSettings()
+        for (box,key) in [(naturalBox,"naturalScroll"),(momentumBox,"scrollMomentum"),(lockBox,"cursorLock"),(hideBox,"hideCursor"),(reconnectBox,"autoReconnect"),(menuBox,"menuBarMode"),(mediaBox,"mediaFunctionKeys")] { UserDefaults.standard.set(box.state == .on,forKey:key) }
+        UserDefaults.standard.set(layoutPopup.indexOfSelectedItem,forKey:"keyboardLayout")
+        UserDefaults.standard.set(shortcutPopup.indexOfSelectedItem,forKey:"exitShortcut")
+        refreshSettings(); refreshMenuBar(); pad.needsDisplay = true
     }
     @objc func resetSettings() {
         UserDefaults.standard.set(InputPreferences.defaultMouse,forKey:InputPreferences.mouseKey)
         UserDefaults.standard.set(InputPreferences.defaultScroll,forKey:InputPreferences.scrollKey)
-        refreshSettings()
+        for key in ["naturalScroll","scrollMomentum","cursorLock","hideCursor","autoReconnect","menuBarMode","mediaFunctionKeys","keyboardLayout","exitShortcut"] { UserDefaults.standard.removeObject(forKey:key) }
+        refreshSettings(); refreshMenuBar(); pad.needsDisplay = true
     }
     @objc func closeSettings() {
         settingsWindow?.orderOut(nil); window.makeKeyAndOrderFront(nil)
     }
     func applicationDidResignActive(_ notification:Notification) {
+        pad.endCapture(); window.makeFirstResponder(nil)
         exitImmersive(restoreMain:false); hid.release()
+    }
+    @objc func showMain() { NSApp.activate(ignoringOtherApps:true); window.makeKeyAndOrderFront(nil) }
+    private func actionMenu() -> NSMenu {
+        let menu = NSMenu()
+        for (title,tag) in [("Home",0x40),("Spotlight",0x221),("App Switcher (⌘ Tab)",-1),("Lock iPhone",0x30),("Show / Hide On-screen Keyboard",0x1AE),("Globe / Change Layout",0x29D),("Brightness Up",0x6F),("Brightness Down",0x70),("Volume Up",0xE9),("Volume Down",0xEA),("Mute",0xE2),("Play / Pause",0xCD),("Previous Track",0xB6),("Next Track",0xB5)] {
+            let item = NSMenuItem(title:title,action:#selector(quickAction(_:)),keyEquivalent:"")
+            item.target = self; item.tag = tag; menu.addItem(item)
+        }
+        return menu
+    }
+    @objc func showActions(_ sender:NSButton) {
+        window.makeFirstResponder(nil)
+        actionMenu().popUp(positioning:nil,at:NSPoint(x:0,y:sender.bounds.height),in:sender)
+    }
+    @objc func quickAction(_ sender:NSMenuItem) {
+        guard hid.connected else { status.stringValue = "Pair your iPhone before sending quick actions."; return }
+        if sender.tag == -1 { hid.chord(43,modifier:8) }
+        else { hid.consumerPulse(UInt16(sender.tag)) }
+    }
+    private func refreshMenuBar() {
+        if !InputPreferences.menuBar {
+            if let item = statusItem { NSStatusBar.system.removeStatusItem(item) }; statusItem = nil; return
+        }
+        if statusItem == nil { statusItem = NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength) }
+        if let button = statusItem?.button {
+            button.image = NSImage(systemSymbolName:hid.connected ? "iphone.radiowaves.left.and.right" : "iphone",accessibilityDescription:"iPhoneRemote")
+            button.image?.isTemplate = true
+            button.toolTip = hid.connected ? "iPhoneRemote — connected" : "iPhoneRemote — disconnected"
+        }
+        let menu = NSMenu()
+        func add(_ title:String,_ selector:Selector) {
+            let item = NSMenuItem(title:title,action:selector,keyEquivalent:""); item.target = self; menu.addItem(item)
+        }
+        add(hid.connected ? "Connected" : "Show iPhoneRemote",#selector(showMain))
+        add("Open control window",#selector(showMain))
+        add("Start pairing",#selector(startPairing)); add("Stop Bluetooth",#selector(stopPairing))
+        add("Settings…",#selector(showSettings))
+        let quick = NSMenuItem(title:"Quick Actions",action:nil,keyEquivalent:""); quick.submenu = actionMenu(); menu.addItem(quick)
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title:"Quit",action:#selector(NSApplication.terminate(_:)),keyEquivalent:""); quit.target = NSApp; menu.addItem(quit)
+        statusItem?.menu = menu
+    }
+    @objc func typeClipboard() {
+        guard hid.connected else { status.stringValue = "Pair your iPhone before typing."; return }
+        guard let value = NSPasteboard.general.string(forType:.string), !value.isEmpty else { status.stringValue = "The clipboard contains no plain text."; return }
+        let text = String(value.prefix(2000))
+        let strokes = ClipboardKeys.encode(text,layout:InputPreferences.layout)
+        let alert = NSAlert()
+        alert.messageText = "Type clipboard into your iPhone?"
+        alert.informativeText = "Will send \(strokes.count) supported characters to the focused field on your iPhone. Unsupported characters are skipped. Maximum 2,000 characters. Make sure the destination is correct."
+        alert.addButton(withTitle:"Type"); alert.addButton(withTitle:"Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            window.makeKeyAndOrderFront(nil); window.makeFirstResponder(pad)
+            hid.typeText(strokes)
+        }
     }
     @objc func startPairing() { hid.start() }
     @objc func stopPairing() { window.makeFirstResponder(nil); hid.stop() }
@@ -493,8 +755,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let old = notification.object as? NSWindow { old.makeFirstResponder(nil) }
         hid.release()
     }
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication) -> Bool { true }
-    func applicationWillTerminate(_ notification:Notification) { exitImmersive(restoreMain:false); hid.stop() }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication) -> Bool { !InputPreferences.menuBar }
+    func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows:Bool) -> Bool { showMain(); return true }
+    func applicationWillTerminate(_ notification:Notification) {
+        pad.endCapture(); exitImmersive(restoreMain:false); hid.stop()
+        if let monitor = eventMonitor { NSEvent.removeMonitor(monitor) }
+    }
 }
 
 let app = NSApplication.shared
