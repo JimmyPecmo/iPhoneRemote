@@ -15,6 +15,9 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
     private var queue: [(Data, CBMutableCharacteristic)] = []
     private var enabled = false
     private var published = false
+    private var pendingServices: [CBMutableService] = []
+    private var publishing = false
+    private var attempt = 0
     private var buttons: UInt8 = 0
     private var modifier: UInt8 = 0
     private var keys = Set<UInt8>()
@@ -32,9 +35,27 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
         return c
     }
     func start() {
+        if publishing { status?("Bluetooth service registration is in progress…"); return }
+        if manager.isAdvertising { status?("Advertising — look for iPhoneRemote or your Mac’s Bluetooth name in iPhone AssistiveTouch devices."); return }
+        if active != nil { status?("A Bluetooth device is already subscribed. Click Stop to reset."); return }
         enabled = true
-        if manager.state == .poweredOn { publish() }
-        else { status?("Waiting for Bluetooth permission or power…") }
+        attempt += 1
+        let current = attempt
+        status?("Start pairing pressed — Bluetooth state: \(manager.state.rawValue)")
+        if manager.state == .poweredOn {
+            if published { advertise() } else { publish() }
+        } else if manager.state == .unauthorized {
+            status?("Bluetooth access denied. Check System Settings > Privacy & Security > Bluetooth.")
+        } else if manager.state == .poweredOff {
+            status?("Bluetooth is off. Turn it on in System Settings.")
+        } else {
+            status?("Waiting for Bluetooth to become ready (state \(manager.state.rawValue))…")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self = self, self.attempt == current, self.enabled, self.active == nil else { return }
+            if self.publishing { self.status?("No service registration callback after 10 seconds. Click Stop and retry.") }
+            else if self.manager.isAdvertising { self.status?("Advertising active. On iPhone try AssistiveTouch > Devices > Bluetooth Devices; also look for your Mac’s name.") }
+        }
     }
     func stop() {
         release()
@@ -42,14 +63,18 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
         manager.stopAdvertising()
         manager.removeAllServices()
         published = false
+        publishing = false
+        pendingServices.removeAll()
+        attempt += 1
         active = nil
         subscribers.removeAll()
         queue.removeAll()
         status?("Stopped. Click Start pairing to advertise again.")
     }
     private func publish() {
-        guard enabled, !published else { return }
-        published = true
+        guard enabled, !published, !publishing else { return }
+        publishing = true
+        manager.removeAllServices()
         keyboard = report(1, input: true)
         mouse = report(2, input: true)
         output = report(1, input: false)
@@ -75,26 +100,54 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
         control = CBMutableCharacteristic(type: uuid("2A4C"), properties: .writeWithoutResponse, value: nil, permissions: .writeEncryptionRequired)
         let service = CBMutableService(type: uuid("00001812-0000-1000-8000-00805F9B34FB"), primary: true)
         service.characteristics = [info, reportMap, mode, control, keyboard, output, mouse]
-        status?("Publishing Bluetooth HID service…")
-        manager.add(service)
+        let deviceInfo = CBMutableService(type: uuid("0000180A-0000-1000-8000-00805F9B34FB"), primary: true)
+        let manufacturer = CBMutableCharacteristic(type: uuid("2A29"), properties: .read, value: Data("iPhoneRemote".utf8), permissions: .readable)
+        let pnp = CBMutableCharacteristic(type: uuid("2A50"), properties: .read, value: Data([2,0,0,0,0,1,0]), permissions: .readable)
+        deviceInfo.characteristics = [manufacturer, pnp]
+        pendingServices = [deviceInfo, service]
+        addNextService()
+    }
+    private func addNextService() {
+        guard enabled, publishing else { return }
+        if pendingServices.isEmpty {
+            publishing = false
+            published = true
+            advertise()
+            return
+        }
+        let next = pendingServices.removeFirst()
+        status?("Registering Bluetooth service \(next.uuid.uuidString)…")
+        manager.add(next)
+    }
+    private func advertise() {
+        guard enabled, published, manager.state == .poweredOn else { return }
+        status?("Services registered. Starting Bluetooth advertising…")
+        manager.startAdvertising([CBAdvertisementDataLocalNameKey: "iPhoneRemote", CBAdvertisementDataServiceUUIDsKey: [uuid("1812")]])
     }
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
         switch peripheral.state {
         case .poweredOn: if enabled { publish() } else { status?("Bluetooth ready. Click Start pairing.") }
         case .unauthorized: status?("Allow Bluetooth access in System Settings.")
-        case .poweredOff: published = false; active = nil; subscribers.removeAll(); queue.removeAll(); status?("Bluetooth is off.")
+        case .poweredOff: published = false; publishing = false; pendingServices.removeAll(); active = nil; subscribers.removeAll(); queue.removeAll(); status?("Bluetooth is off.")
         case .unsupported: status?("Bluetooth LE peripheral mode unavailable.")
         default: status?("Bluetooth initializing…")
         }
     }
     func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
-        if let error = error { published = false; status?("HID service failed: " + error.localizedDescription); return }
-        guard enabled else { return }
-        peripheral.startAdvertising([CBAdvertisementDataLocalNameKey: "iPhoneRemote", CBAdvertisementDataServiceUUIDsKey: [uuid("1812")]])
+        guard enabled, publishing else { return }
+        if let error = error {
+            let e = error as NSError
+            published = false; publishing = false; pendingServices.removeAll()
+            status?("Service \(service.uuid.uuidString) failed (\(e.domain) \(e.code)): \(e.localizedDescription)")
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.addNextService() }
     }
     func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: Error?) {
-        if let error = error { status?("Advertising failed: " + error.localizedDescription) }
-        else { status?("Pair in iPhone Settings > Bluetooth.") }
+        if let error = error {
+            let e = error as NSError
+            status?("Advertising failed (\(e.domain) \(e.code)): \(e.localizedDescription)")
+        } else { status?("Advertising active. Pair in iPhone Bluetooth or AssistiveTouch > Devices > Bluetooth Devices.") }
     }
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
         guard enabled, characteristic === keyboard || characteristic === mouse else { return }
@@ -249,6 +302,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let subtitle = NSTextField(wrappingLabelWithString:"Bluetooth keyboard and mouse · No iPhone app required")
         subtitle.textColor = .secondaryLabelColor
         status.font = .systemFont(ofSize:13,weight:.medium)
+        status.isSelectable = true
+        status.maximumNumberOfLines = 4
         let start = NSButton(title:"Start pairing",target:self,action:#selector(startPairing))
         let stop = NSButton(title:"Stop",target:self,action:#selector(stopPairing))
         let buttons = NSStackView(views:[start,stop]); buttons.orientation = .horizontal; buttons.spacing = 8
@@ -266,9 +321,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             pad.widthAnchor.constraint(equalTo:stack.widthAnchor),
             pad.heightAnchor.constraint(greaterThanOrEqualToConstant:100),
             status.widthAnchor.constraint(equalTo:stack.widthAnchor),
+            status.heightAnchor.constraint(greaterThanOrEqualToConstant:58),
             instructions.widthAnchor.constraint(equalTo:stack.widthAnchor)
         ])
-        hid.status = { [weak self] text in self?.status.stringValue = text }
+        hid.status = { [weak self] text in
+            NSLog("iPhoneRemote Bluetooth: %@", text)
+            self?.status.stringValue = text
+        }
         let menu = NSMenu(); let item = NSMenuItem(); menu.addItem(item)
         let appMenu = NSMenu(); appMenu.addItem(withTitle:"Quit iPhoneRemote",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q"); item.submenu = appMenu
         NSApp.mainMenu = menu
