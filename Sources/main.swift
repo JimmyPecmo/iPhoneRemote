@@ -240,6 +240,8 @@ final class Pad: NSView {
     let hid: HID
     private var tracking: NSTrackingArea?
     private var focused = false
+    var onEscape: (() -> Void)?
+    var isFullScreenPad = false
     init(hid: HID) { self.hid = hid; super.init(frame: .zero); wantsLayer = true }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     override var acceptsFirstResponder: Bool { true }
@@ -260,13 +262,19 @@ final class Pad: NSView {
         let a: [NSAttributedString.Key:Any] = [.font:NSFont.systemFont(ofSize: 19,weight: .semibold),.foregroundColor:NSColor.labelColor]
         let s = (text as NSString).size(withAttributes: a)
         (text as NSString).draw(at: NSPoint(x:(bounds.width-s.width)/2,y:bounds.midY+8),withAttributes:a)
-        let hint = "Move • Click • Scroll • Type   |   Esc to release"
+        let hint = isFullScreenPad
+            ? "Move • Click • Scroll • Type   |   Esc to exit full screen"
+            : "Move • Click • Scroll • Type   |   Esc to release"
         let b: [NSAttributedString.Key:Any] = [.font:NSFont.systemFont(ofSize: 12),.foregroundColor:NSColor.secondaryLabelColor]
         let hs = (hint as NSString).size(withAttributes:b)
         (hint as NSString).draw(at:NSPoint(x:(bounds.width-hs.width)/2,y:bounds.midY-22),withAttributes:b)
     }
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { window?.makeFirstResponder(nil); return }
+        if event.keyCode == 53 {
+            if let onEscape = onEscape { onEscape() }
+            else { window?.makeFirstResponder(nil) }
+            return
+        }
         hid.flags(event); hid.key(event,down:true)
     }
     override func keyUp(with event: NSEvent) { hid.key(event,down:false) }
@@ -291,13 +299,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var window: NSWindow!
     var hid: HID!
     var pad: Pad!
+    private var normalContent: NSView!
+    private var fullScreenPad: Pad?
+    private var fullScreenTransition = false
     let status = NSTextField(wrappingLabelWithString: "Bluetooth initializing…")
     func applicationDidFinishLaunching(_ notification: Notification) {
         hid = HID()
         pad = Pad(hid:hid)
         window = NSWindow(contentRect:NSRect(x:0,y:0,width:640,height:430),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         window.title = "iPhoneRemote"; window.minSize = NSSize(width:480,height:340); window.delegate = self
-        let root = NSView(); window.contentView = root
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        let root = NSView(); normalContent = root; window.contentView = root
         let title = NSTextField(labelWithString:"iPhoneRemote"); title.font = .systemFont(ofSize:28,weight:.bold)
         let subtitle = NSTextField(wrappingLabelWithString:"Bluetooth keyboard and mouse · No iPhone app required")
         subtitle.textColor = .secondaryLabelColor
@@ -306,7 +318,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         status.maximumNumberOfLines = 4
         let start = NSButton(title:"Start pairing",target:self,action:#selector(startPairing))
         let stop = NSButton(title:"Stop",target:self,action:#selector(stopPairing))
-        let buttons = NSStackView(views:[start,stop]); buttons.orientation = .horizontal; buttons.spacing = 8
+        let fullScreen = NSButton(title:"Full Screen Control Pad",target:self,action:#selector(togglePadFullScreen))
+        let buttons = NSStackView(views:[start,stop,fullScreen]); buttons.orientation = .horizontal; buttons.spacing = 8
         let instructions = NSTextField(wrappingLabelWithString:"On iPhone, open Settings > Accessibility > Touch > AssistiveTouch and enable it for mouse input. Pair in Bluetooth settings.")
         instructions.textColor = .secondaryLabelColor
         let stack = NSStackView(views:[title,subtitle,status,buttons,pad,instructions])
@@ -332,6 +345,58 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let appMenu = NSMenu(); appMenu.addItem(withTitle:"Quit iPhoneRemote",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q"); item.submenu = appMenu
         NSApp.mainMenu = menu
         window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true)
+    }
+    @objc func togglePadFullScreen() {
+        guard !fullScreenTransition else { return }
+        window.makeFirstResponder(nil)
+        hid.release()
+        window.toggleFullScreen(nil)
+    }
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        fullScreenTransition = true
+        window.makeFirstResponder(nil)
+        hid.release()
+        let root = NSView()
+        let largePad = Pad(hid: hid)
+        largePad.isFullScreenPad = true
+        largePad.onEscape = { [weak self] in self?.togglePadFullScreen() }
+        largePad.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(largePad)
+        NSLayoutConstraint.activate([
+            largePad.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            largePad.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            largePad.topAnchor.constraint(equalTo: root.topAnchor),
+            largePad.bottomAnchor.constraint(equalTo: root.bottomAnchor)
+        ])
+        fullScreenPad = largePad
+        window.contentView = root
+    }
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        fullScreenTransition = false
+        window.makeFirstResponder(fullScreenPad)
+    }
+    func windowWillExitFullScreen(_ notification: Notification) {
+        fullScreenTransition = true
+        window.makeFirstResponder(nil)
+        hid.release()
+    }
+    private func restoreNormalPad() {
+        window.makeFirstResponder(nil)
+        hid.release()
+        window.contentView = normalContent
+        fullScreenPad = nil
+        fullScreenTransition = false
+        window.makeFirstResponder(nil)
+    }
+    func windowDidExitFullScreen(_ notification: Notification) {
+        restoreNormalPad()
+    }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        restoreNormalPad()
+    }
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        fullScreenTransition = false
+        window.makeFirstResponder(fullScreenPad)
     }
     @objc func startPairing() { hid.start() }
     @objc func stopPairing() { window.makeFirstResponder(nil); hid.stop() }
