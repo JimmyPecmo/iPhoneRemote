@@ -14,7 +14,15 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
     private var typingTimer: Timer?
     private var typingBuffer: [(UInt8,UInt8)] = []
     var connected: Bool { active != nil }
-    var canSendWheel: Bool { connected && queue.count < 3 }
+    // Relative motion should not be queued behind stale input reports.
+    var canSendWheel: Bool { connected && queue.isEmpty }
+    @discardableResult func tryScroll(wheel: Int = 0, dx: Int = 0, dy: Int = 0) -> Bool {
+        guard let central = active, let c = mouse, enabled, queue.isEmpty,
+              c.subscribedCentrals?.contains(where: { $0.identifier == central.identifier }) == true else { return false }
+        func byte(_ x: Int) -> UInt8 { UInt8(bitPattern: Int8(max(-127,min(127,x)))) }
+        return manager.updateValue(Data([buttons,byte(dx),byte(dy),byte(wheel)]),for:c,onSubscribedCentrals:[central])
+    }
+    var primaryButtonDown: Bool { buttons & 1 != 0 }
     var connectionChanged: (() -> Void)?
     private var output: CBMutableCharacteristic!
     private var control: CBMutableCharacteristic!
@@ -301,9 +309,10 @@ enum InputPreferences {
     static let scrollKey = "scrollSpeed"
     static let defaultMouse = 0.30
     static let defaultScroll = 0.10
-    static func register() { UserDefaults.standard.register(defaults:[mouseKey:defaultMouse,scrollKey:defaultScroll,"naturalScroll":true,"scrollMomentum":false,"cursorLock":true,"hideCursor":true,"autoReconnect":true,"menuBarMode":true,"mediaFunctionKeys":true,"keyboardLayout":0,"exitShortcut":0]) }
+    static func register() { UserDefaults.standard.register(defaults:[mouseKey:defaultMouse,scrollKey:defaultScroll,"naturalScroll":true,"scrollMomentum":false,"trackpadSwipe":false,"cursorLock":true,"hideCursor":true,"autoReconnect":true,"menuBarMode":true,"mediaFunctionKeys":true,"keyboardLayout":0,"exitShortcut":0]) }
     static var natural: Bool { UserDefaults.standard.bool(forKey:"naturalScroll") }
     static var momentum: Bool { UserDefaults.standard.bool(forKey:"scrollMomentum") }
+    static var swipe: Bool { UserDefaults.standard.bool(forKey:"trackpadSwipe") }
     static var lock: Bool { UserDefaults.standard.bool(forKey:"cursorLock") }
     static var hide: Bool { UserDefaults.standard.bool(forKey:"hideCursor") }
     static var autoReconnect: Bool { UserDefaults.standard.bool(forKey:"autoReconnect") }
@@ -362,12 +371,25 @@ final class Pad: NSView {
     private var remainderY = 0.0
     private var remainderScroll = 0.0
     private var scrollTimer: Timer?
+    private var swipeActive = false
+    private var swipeX = 0.0
+    private var swipeY = 0.0
+    private var lastScrollTime: TimeInterval = 0
+    private var gestureEnded = false
+    private var lastWheelTime: TimeInterval = 0
+    private var wheelDirection = 0
+    private func finishSwipe() {
+        if swipeActive { swipeActive = false; hid.pointer(button:1,down:false) }
+        swipeX = 0; swipeY = 0
+    }
     private var cursorLocked = false
     private var cursorHidden = false
     private var captureAttempted = false
     var isControlling: Bool { focused && window?.isKeyWindow == true }
     private func resetMotion() {
+        finishSwipe()
         remainderX = 0; remainderY = 0; remainderScroll = 0
+        lastScrollTime = 0; lastWheelTime = 0; wheelDirection = 0; gestureEnded = false
         scrollTimer?.invalidate(); scrollTimer = nil
     }
     func beginCapture() {
@@ -385,10 +407,41 @@ final class Pad: NSView {
     deinit { endCapture() }
     private func drainScroll() {
         guard isControlling, hid.connected else { resetMotion(); return }
-        guard abs(remainderScroll) >= 1, hid.canSendWheel else { return }
-        let step = remainderScroll > 0 ? 1 : -1
-        remainderScroll -= Double(step)
-        hid.pointer(wheel:step)
+        let now = ProcessInfo.processInfo.systemUptime
+        let idle = now-lastScrollTime
+        if swipeActive {
+            let dx = Int(max(-24,min(24,swipeX)).rounded(.towardZero))
+            let dy = Int(max(-24,min(24,swipeY)).rounded(.towardZero))
+            if (dx != 0 || dy != 0) && hid.tryScroll(dx:dx,dy:dy) {
+                swipeX -= Double(dx); swipeY -= Double(dy)
+            }
+            if (gestureEnded && abs(swipeX) < 1 && abs(swipeY) < 1) || idle > 0.12 {
+                finishSwipe()
+            }
+        } else if abs(remainderScroll) >= 1 && idle < 0.12 {
+            // 60 Hz pacing, coalesced when several ticks arrive together.
+            // Never enqueue wheel reports: on BLE backpressure keep only the
+            // small, recent accumulator and try again on the next frame.
+            if now-lastWheelTime >= 1.0/65.0 {
+                let direction = remainderScroll > 0 ? 1 : -1
+                let step = direction * min(3,Int(abs(remainderScroll)))
+                if hid.tryScroll(wheel:step) {
+                    remainderScroll -= Double(step)
+                    lastWheelTime = now; wheelDirection = direction
+                }
+            }
+        }
+        if idle >= 0.12 || (gestureEnded && !swipeActive && abs(remainderScroll) < 1) {
+            remainderScroll = 0
+            finishSwipe()
+            scrollTimer?.invalidate(); scrollTimer = nil
+        }
+    }
+    private func startScrollTimer() {
+        guard scrollTimer == nil else { return }
+        let t = Timer(timeInterval:1.0/60.0,repeats:true) { [weak self] _ in self?.drainScroll() }
+        scrollTimer = t
+        RunLoop.main.add(t,forMode:.common)
     }
     private static func whole(_ amount: Double, _ remainder: inout Double) -> Int {
         let total = amount + remainder
@@ -462,7 +515,7 @@ final class Pad: NSView {
     }
     override func flagsChanged(with event: NSEvent) { hid.flags(event) }
     private func motion(_ e:NSEvent) {
-        guard focused else { return }
+        guard focused, !swipeActive else { return }
         let dx = Self.whole(Double(e.deltaX)*InputPreferences.mouse,&remainderX)
         let dy = Self.whole(Double(e.deltaY)*InputPreferences.mouse,&remainderY)
         if dx != 0 || dy != 0 { hid.pointer(dx:dx,dy:dy) }
@@ -478,26 +531,54 @@ final class Pad: NSView {
             window?.makeFirstResponder(self); beginCapture(); return
         }
         beginCapture()
+        finishSwipe()
         hid.pointer(button:1,down:true)
     }
     override func mouseUp(with e:NSEvent) { if focused { hid.pointer(button:1,down:false) } }
-    override func rightMouseDown(with e:NSEvent) { if focused { hid.pointer(button:2,down:true) } }
+    override func rightMouseDown(with e:NSEvent) { if focused { finishSwipe(); hid.pointer(button:2,down:true) } }
     override func rightMouseUp(with e:NSEvent) { if focused { hid.pointer(button:2,down:false) } }
     override func scrollWheel(with e:NSEvent) {
         guard isControlling, hid.connected else { return }
-        if !InputPreferences.momentum && !e.momentumPhase.isEmpty { return }
-        if e.phase.contains(.began) && abs(remainderScroll) < 1 { remainderScroll = 0 }
-        // Precise trackpad deltas are pixels, ordinary wheels report line ticks.
-        let delta = e.hasPreciseScrollingDeltas ? Double(e.scrollingDeltaY)/4.0 : Double(e.deltaY)*10.0
-        let scaled = delta * InputPreferences.scroll * (InputPreferences.natural ? 1.0 : -1.0)
-        if scaled == 0 { return }
-        if remainderScroll * scaled < 0 { remainderScroll = 0 }
-        remainderScroll = max(-12,min(12,remainderScroll+scaled))
-        if scrollTimer == nil {
-            let t = Timer(timeInterval:1.0/45.0,repeats:true) { [weak self] _ in self?.drainScroll() }
-            scrollTimer = t
-            RunLoop.main.add(t,forMode:.common)
+        if e.phase.contains(.cancelled) {
+            resetMotion(); return
         }
+        if e.phase.contains(.began) {
+            finishSwipe(); remainderScroll = 0; gestureEnded = false
+        }
+        let momentum = !e.momentumPhase.isEmpty
+        if momentum && (!InputPreferences.momentum || InputPreferences.swipe) { return }
+        let ended = e.phase.contains(.ended) || e.momentumPhase.contains(.ended)
+        let direction = InputPreferences.natural ? 1.0 : -1.0
+        let now = ProcessInfo.processInfo.systemUptime
+        if e.hasPreciseScrollingDeltas && InputPreferences.swipe {
+            // A drag is optional because it changes the iPhone pointer position
+            // and can select content instead of scrolling, depending on the app.
+            // Wait for real movement before pressing the button.
+            guard swipeActive || !hid.primaryButtonDown else { return }
+            swipeX += Double(e.scrollingDeltaX)*InputPreferences.scroll*5*direction
+            swipeY -= Double(e.scrollingDeltaY)*InputPreferences.scroll*5*direction
+            if !swipeActive && !ended && hypot(swipeX,swipeY) >= 6 {
+                swipeActive = true
+                hid.pointer(button:1,down:true)
+            }
+            swipeX = max(-36,min(36,swipeX)); swipeY = max(-36,min(36,swipeY))
+            lastScrollTime = now; gestureEnded = ended
+            if swipeActive {
+                startScrollTimer(); drainScroll()
+            } else if ended { finishSwipe() }
+            return
+        }
+        // Precise scrolling is in pixels; discrete scrolling is in wheel lines.
+        // At the 10% default, a trackpad tick is now about 16 pixels instead of 40.
+        let delta = e.hasPreciseScrollingDeltas ? Double(e.scrollingDeltaY)/1.6 : Double(e.deltaY)*10.0
+        let scaled = delta * InputPreferences.scroll * direction
+        if scaled != 0 {
+            if remainderScroll * scaled < 0 { remainderScroll = 0; lastWheelTime = 0 }
+            remainderScroll = max(-5,min(5,remainderScroll+scaled))
+            lastScrollTime = now; gestureEnded = false
+            startScrollTimer(); drainScroll()
+        }
+        if ended { gestureEnded = true }
     }
 }
 
@@ -510,6 +591,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
     private let naturalBox = NSButton(checkboxWithTitle:"Follow Mac scroll direction",target:nil,action:nil)
     private let momentumBox = NSButton(checkboxWithTitle:"Forward inertial scrolling",target:nil,action:nil)
+    private let swipeBox = NSButton(checkboxWithTitle:"Trackpad swipe / drag mode (experimental)",target:nil,action:nil)
     private let lockBox = NSButton(checkboxWithTitle:"Lock Mac cursor",target:nil,action:nil)
     private let hideBox = NSButton(checkboxWithTitle:"Hide Mac cursor",target:nil,action:nil)
     private let reconnectBox = NSButton(checkboxWithTitle:"Reconnect automatically",target:nil,action:nil)
@@ -626,7 +708,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let settings = settingsWindow {
             refreshSettings(); settings.makeKeyAndOrderFront(nil); return
         }
-        let settings = NSWindow(contentRect:NSRect(x:0,y:0,width:490,height:580),styleMask:[.titled,.closable],backing:.buffered,defer:false)
+        let settings = NSWindow(contentRect:NSRect(x:0,y:0,width:490,height:615),styleMask:[.titled,.closable],backing:.buffered,defer:false)
         settings.title = "iPhoneRemote Settings"; settings.isReleasedWhenClosed = false
         let root = NSView(); settings.contentView = root
         let heading = NSTextField(labelWithString:"Control Pad")
@@ -647,7 +729,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let done = NSButton(title:"Done",target:self,action:#selector(closeSettings))
         done.keyEquivalent = "\r"
         let buttons = NSStackView(views:[reset,done]); buttons.orientation = .horizontal; buttons.spacing = 8
-        let checks = [naturalBox,momentumBox,lockBox,hideBox,reconnectBox,menuBox,mediaBox]
+        let checks = [naturalBox,momentumBox,swipeBox,lockBox,hideBox,reconnectBox,menuBox,mediaBox]
         for check in checks { check.target = self; check.action = #selector(saveSettings) }
         layoutPopup.addItems(withTitles:["US ANSI","UK","German QWERTZ","French AZERTY"])
         shortcutPopup.addItems(withTitles:["Option + Escape","Control + Option + Escape","Shift + Option + Escape"])
@@ -675,14 +757,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         scrollSlider.doubleValue = InputPreferences.scroll
         mouseValue.stringValue = "\(Int((mouseSlider.doubleValue * 100).rounded()))%"
         scrollValue.stringValue = "\(Int((scrollSlider.doubleValue * 100).rounded()))%"
-        for (box,value) in [(naturalBox,InputPreferences.natural),(momentumBox,InputPreferences.momentum),(lockBox,InputPreferences.lock),(hideBox,InputPreferences.hide),(reconnectBox,InputPreferences.autoReconnect),(menuBox,InputPreferences.menuBar),(mediaBox,InputPreferences.media)] { box.state = value ? .on : .off }
+        for (box,value) in [(naturalBox,InputPreferences.natural),(momentumBox,InputPreferences.momentum),(swipeBox,InputPreferences.swipe),(lockBox,InputPreferences.lock),(hideBox,InputPreferences.hide),(reconnectBox,InputPreferences.autoReconnect),(menuBox,InputPreferences.menuBar),(mediaBox,InputPreferences.media)] { box.state = value ? .on : .off }
         layoutPopup.selectItem(at:max(0,min(3,InputPreferences.layout)))
         shortcutPopup.selectItem(at:max(0,min(2,InputPreferences.shortcut)))
     }
     @objc func saveSettings() {
         UserDefaults.standard.set(mouseSlider.doubleValue,forKey:InputPreferences.mouseKey)
         UserDefaults.standard.set(scrollSlider.doubleValue,forKey:InputPreferences.scrollKey)
-        for (box,key) in [(naturalBox,"naturalScroll"),(momentumBox,"scrollMomentum"),(lockBox,"cursorLock"),(hideBox,"hideCursor"),(reconnectBox,"autoReconnect"),(menuBox,"menuBarMode"),(mediaBox,"mediaFunctionKeys")] { UserDefaults.standard.set(box.state == .on,forKey:key) }
+        for (box,key) in [(naturalBox,"naturalScroll"),(momentumBox,"scrollMomentum"),(swipeBox,"trackpadSwipe"),(lockBox,"cursorLock"),(hideBox,"hideCursor"),(reconnectBox,"autoReconnect"),(menuBox,"menuBarMode"),(mediaBox,"mediaFunctionKeys")] { UserDefaults.standard.set(box.state == .on,forKey:key) }
         UserDefaults.standard.set(layoutPopup.indexOfSelectedItem,forKey:"keyboardLayout")
         UserDefaults.standard.set(shortcutPopup.indexOfSelectedItem,forKey:"exitShortcut")
         refreshSettings(); refreshMenuBar(); pad.needsDisplay = true
@@ -690,7 +772,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func resetSettings() {
         UserDefaults.standard.set(InputPreferences.defaultMouse,forKey:InputPreferences.mouseKey)
         UserDefaults.standard.set(InputPreferences.defaultScroll,forKey:InputPreferences.scrollKey)
-        for key in ["naturalScroll","scrollMomentum","cursorLock","hideCursor","autoReconnect","menuBarMode","mediaFunctionKeys","keyboardLayout","exitShortcut"] { UserDefaults.standard.removeObject(forKey:key) }
+        for key in ["naturalScroll","scrollMomentum","trackpadSwipe","cursorLock","hideCursor","autoReconnect","menuBarMode","mediaFunctionKeys","keyboardLayout","exitShortcut"] { UserDefaults.standard.removeObject(forKey:key) }
         refreshSettings(); refreshMenuBar(); pad.needsDisplay = true
     }
     @objc func closeSettings() {
