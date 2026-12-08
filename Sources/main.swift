@@ -559,7 +559,7 @@ final class Pad: NSView {
     }
     override func draw(_ dirtyRect: NSRect) {
         if phoneStyle {
-            NSColor.black.setFill(); dirtyRect.fill()
+            NSColor.black.setFill(); NSBezierPath(rect:dirtyRect).fill()
             if mirror?.layer.isHidden == false { return }
         }
         (focused ? NSColor.controlAccentColor.withAlphaComponent(0.12) : NSColor.controlBackgroundColor).setFill()
@@ -741,7 +741,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.isOpaque = false; window.backgroundColor = .clear; window.hasShadow = true
         window.level = .floating
         window.delegate = self
-        window.collectionBehavior = [.fullScreenNone,.fullScreenAuxiliary]
+        window.collectionBehavior = [.fullScreenNone]
         let root = NSView(); root.wantsLayer = true
         root.appearance = NSAppearance(named:.darkAqua)
         root.layer?.backgroundColor = NSColor(calibratedWhite:0.065,alpha:1).cgColor
@@ -866,9 +866,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             connectButton.isEnabled = !connecting
             cancelButton.isHidden = !connecting
         } else if live && !hid.connected {
+            pad.endCapture(); window.makeFirstResponder(nil)
             showCaptureHint()
         }
-        if !live && !padOnly { hideCaptureHint(); pad.endCapture(); window.makeFirstResponder(nil) }
+        if !live && !padOnly { pad.endCapture(); window.makeFirstResponder(nil); hideCaptureHint() }
     }
     private func hideCaptureHint() {
         hintGeneration += 1; captureHint.isHidden = true
@@ -920,7 +921,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if mirror.running { add("Stop mirroring",#selector(disconnectPhone)) }
         else { add("Connect iPhone",#selector(connectPhone)) }
         add("Pair Bluetooth",#selector(startPairing))
-        add("Control without mirroring",#selector(showPadOnly))
+        if padOnly && mirror.layer.isHidden { add("Return to setup",#selector(disconnectPhone)) }
+        else { add("Control without mirroring",#selector(showPadOnly)) }
         add("Full screen",#selector(togglePadFullScreen))
         add(floating ? "Disable always on top" : "Keep above other windows",#selector(toggleFloating))
         menu.addItem(.separator())
