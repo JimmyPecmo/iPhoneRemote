@@ -406,6 +406,41 @@ final class ImmersiveWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 }
+// Pace conventional one-count wheel reports instead of sending accelerated bursts.
+// iOS may discard early reports after an idle period; lead-ins are deliberately
+// small and only scheduled when real accumulated input reaches one count.
+struct WheelPacer {
+    private(set) var pending = 0.0
+    private var lastAccepted: TimeInterval = -10
+    private var lastDirection = 0
+    private var lead = 0
+    private var primed = false
+    mutating func beginGesture() {
+        pending = 0; lead = 0; primed = false
+    }
+    mutating func add(_ delta: Double) {
+        guard delta.isFinite, delta != 0 else { return }
+        if pending * delta < 0 {
+            pending = 0; lead = 0; primed = false
+        }
+        pending = max(-6,min(6,pending+delta))
+    }
+    mutating func next(at now: TimeInterval) -> Int? {
+        guard abs(pending) >= 1, now-lastAccepted >= 0.015 else { return nil }
+        let direction = pending > 0 ? 1 : -1
+        if !primed || direction != lastDirection {
+            lead = (now-lastAccepted > 0.5 || direction != lastDirection) ? 2 : 0
+            primed = true
+        }
+        return direction
+    }
+    mutating func accepted(_ direction: Int, at now: TimeInterval) {
+        lastAccepted = now; lastDirection = direction
+        if lead > 0 { lead -= 1 } else { pending -= Double(direction) }
+    }
+    mutating func discard() { pending = 0; lead = 0; primed = false }
+}
+
 final class Pad: NSView {
     let hid: HID
     private var tracking: NSTrackingArea?
@@ -419,20 +454,16 @@ final class Pad: NSView {
     }
     private var remainderX = 0.0
     private var remainderY = 0.0
-    private var remainderScroll = 0.0
+    private var wheel = WheelPacer()
     private var scrollTimer: Timer?
     private var swipeActive = false
     private var swipeX = 0.0
     private var swipeY = 0.0
     private var lastScrollTime: TimeInterval = 0
     private var gestureEnded = false
-    private var lastWheelTime: TimeInterval = 0
-    private var wheelDirection = 0
-    private var smoothWheel = 0.0
     private var scrollInputCount = 0
     private var scrollSentCount = 0
     private var scrollBusyCount = 0
-    private var lastScrollDiagnostic: TimeInterval = 0
     var scrollDiagnostic: String {
         "Trackpad events: \(scrollInputCount) · wheel reports: \(scrollSentCount) · BLE busy: \(scrollBusyCount)"
     }
@@ -446,8 +477,8 @@ final class Pad: NSView {
     var isControlling: Bool { focused && window?.isKeyWindow == true }
     private func resetMotion() {
         finishSwipe()
-        remainderX = 0; remainderY = 0; remainderScroll = 0
-        lastScrollTime = 0; lastWheelTime = 0; wheelDirection = 0; gestureEnded = false; smoothWheel = 0
+        remainderX = 0; remainderY = 0; wheel = WheelPacer()
+        lastScrollTime = 0; gestureEnded = false
         scrollTimer?.invalidate(); scrollTimer = nil
     }
     func beginCapture() {
@@ -476,26 +507,13 @@ final class Pad: NSView {
             if (gestureEnded && abs(swipeX) < 1 && abs(swipeY) < 1) || idle > 0.12 {
                 finishSwipe()
             }
-        } else if idle < 0.18 {
-            // Uniform 60 Hz frames. A small signed low-pass accumulator absorbs
-            // trackpad event batching without losing direction reversals.
-            let available = remainderScroll
-            smoothWheel = smoothWheel * 0.28 + available * 0.72
-            if abs(available) >= 1 && (lastWheelTime == 0 || now-lastWheelTime >= 0.012) {
-                let desired = gestureEnded ? available : smoothWheel
-                let step = Int(max(-40,min(40,desired)).rounded(.towardZero))
-                let bounded = (available > 0 ? 1 : -1) * min(abs(step),Int(abs(available)))
-                if bounded != 0 {
-                    if hid.tryScroll(wheel:bounded) {
-                        remainderScroll -= Double(bounded)
-                        smoothWheel -= Double(bounded)
-                        lastWheelTime = now; scrollSentCount += 1
-                    } else { scrollBusyCount += 1 }
-                }
-            }
+        } else if idle < 0.10, let step = wheel.next(at:now) {
+            if hid.tryScroll(wheel:step) {
+                wheel.accepted(step,at:now); scrollSentCount += 1
+            } else { scrollBusyCount += 1 }
         }
-        if idle >= 0.18 || (gestureEnded && !swipeActive && abs(remainderScroll) < 1) {
-            remainderScroll = 0; smoothWheel = 0
+        if idle >= 0.10 || (gestureEnded && !swipeActive && abs(wheel.pending) < 1) {
+            wheel.discard()
             finishSwipe()
             scrollTimer?.invalidate(); scrollTimer = nil
         }
@@ -579,6 +597,8 @@ final class Pad: NSView {
     override func flagsChanged(with event: NSEvent) { hid.flags(event) }
     private func motion(_ e:NSEvent) {
         guard focused, !swipeActive else { return }
+        // Avoid incidental trackpad pointer reports competing with wheel reports.
+        if scrollTimer != nil && !gestureEnded && ProcessInfo.processInfo.systemUptime-lastScrollTime < 0.05 && !hid.primaryButtonDown { return }
         let dx = Self.whole(Double(e.deltaX)*InputPreferences.mouse,&remainderX)
         let dy = Self.whole(Double(e.deltaY)*InputPreferences.mouse,&remainderY)
         if dx != 0 || dy != 0 { hid.pointer(dx:dx,dy:dy) }
@@ -606,7 +626,7 @@ final class Pad: NSView {
             resetMotion(); return
         }
         if e.phase.contains(.began) {
-            finishSwipe(); remainderScroll = 0; smoothWheel = 0; gestureEnded = false
+            finishSwipe(); wheel.beginGesture(); gestureEnded = false
         }
         let momentum = !e.momentumPhase.isEmpty
         if momentum && (!InputPreferences.momentum || InputPreferences.swipe) { return }
@@ -631,15 +651,13 @@ final class Pad: NSView {
             } else if ended { finishSwipe() }
             return
         }
-        // High-resolution counts: 3 per precise pixel at the 10% default.
-        // A discrete wheel detent is converted to 40 high-resolution counts.
-        let delta = e.hasPreciseScrollingDeltas ? Double(e.scrollingDeltaY)*30 : Double(e.deltaY)*400
+        // Treat macOS precise deltas as displacement, not HID counts.
+        // Default speed: about 8 trackpad points per one wheel count.
+        let delta = e.hasPreciseScrollingDeltas ? Double(e.scrollingDeltaY)*1.25 : Double(e.deltaY)*10
         let scaled = delta * InputPreferences.scroll * direction
         if scaled != 0 {
             scrollInputCount += 1
-            // A signed accumulator naturally cancels opposite motion; no
-            // resetting on individual noisy deltas, and no idle bursts.
-            remainderScroll = max(-100,min(100,remainderScroll+scaled))
+            wheel.add(scaled)
             lastScrollTime = now; gestureEnded = false
             startScrollTimer()
         }
@@ -806,7 +824,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let root = NSView(); settings.contentView = root
         let heading = NSTextField(labelWithString:"Control Pad")
         heading.font = .systemFont(ofSize:21,weight:.semibold)
-        let description = NSTextField(wrappingLabelWithString:"High-resolution trackpad scroll. To route physical media keys without Accessibility permission, use Fn/Globe + F1–F12 or enable standard function keys in macOS Keyboard Shortcuts.")
+        let description = NSTextField(wrappingLabelWithString:"Trackpad wheel reports use a paced, low-count stream. To route physical media keys without Accessibility permission, use Fn/Globe + F1–F12 or enable standard function keys in macOS Keyboard Shortcuts.")
         description.textColor = .secondaryLabelColor
         mouseSlider.target = self; mouseSlider.action = #selector(saveSettings); mouseSlider.isContinuous = true
         scrollSlider.target = self; scrollSlider.action = #selector(saveSettings); scrollSlider.isContinuous = true
@@ -972,7 +990,21 @@ if CommandLine.arguments.contains("--self-test") {
     expect(fr.count == 5 && fr[0].0 == 20 && fr[1].0 == 4 && fr[4].1 == 2,"French AZERTY")
     expect(ClipboardKeys.encode("🙂",layout:0).isEmpty,"Unsupported characters")
     expect(HID.keyMap[53] == 41,"Escape usage")
-    print("iPhoneRemote input encoding self-tests passed")
+    var wheel = WheelPacer()
+    wheel.add(0.4); expect(wheel.next(at:1) == nil,"Scroll fractional accumulation")
+    wheel.add(0.6)
+    for i in 0..<3 {
+        let time = 1.0+Double(i)*0.017
+        expect(wheel.next(at:time) == 1,"Wheel startup lead-in")
+        wheel.accepted(1,at:time)
+    }
+    expect(abs(wheel.pending) < 0.0001,"Wheel displacement consumed once")
+    wheel.add(100); expect(wheel.pending == 6,"Wheel backlog bounded")
+    wheel.add(-2); expect(wheel.pending == -2,"Wheel reverses without stale backlog")
+    expect(wheel.next(at:1.04) == nil,"Wheel spacing")
+    expect(wheel.next(at:1.06) == -1,"Wheel reversal")
+    wheel.discard(); expect(wheel.next(at:2) == nil,"Wheel idle discard")
+    print("iPhoneRemote input encoding and wheel pacing self-tests passed")
 } else {
     let app = NSApplication.shared
     let delegate = App()
