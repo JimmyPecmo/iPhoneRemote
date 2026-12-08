@@ -10,6 +10,8 @@ import CoreFoundation
 final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
     let layer = AVSampleBufferDisplayLayer()
     var status: ((String) -> Void)?
+    var videoSizeChanged: ((CGSize?) -> Void)?
+    private(set) var videoSize: CGSize?
     var running: Bool { process != nil }
     private var process: Process?
     private var stopping = false
@@ -317,6 +319,7 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
         units.removeAll(); fragment = nil; timestamp = nil; sequence = nil; damaged = false
         sps = nil; pps = nil; format = nil; needKeyframe = true; announced = false
         layer.flushAndRemoveImage(); layer.isHidden = true
+        if videoSize != nil { videoSize = nil; videoSizeChanged?(nil) }
     }
 
     func stop(notify:Bool = true, message:String = "Screen mirroring stopped. Bluetooth control is still available.") {
@@ -440,6 +443,12 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
         }
         if !layer.isReadyForMoreMediaData { layer.flush(); needKeyframe = true; if !keyframe { return } }
         layer.enqueue(sample); needKeyframe = false; layer.isHidden = false
+        // Use the decoded display dimensions, including clean aperture and pixel aspect.
+        let dimensions = CMVideoFormatDescriptionGetPresentationDimensions(format,usePixelAspectRatio:true,useCleanAperture:true)
+        if dimensions.width.isFinite && dimensions.height.isFinite && dimensions.width > 0 && dimensions.height > 0 && dimensions != videoSize {
+            videoSize = dimensions
+            videoSizeChanged?(dimensions)
+        }
         if !announced {
             announced = true
             status?("Live screen — click the preview to capture input; use your exit shortcut to release.")
