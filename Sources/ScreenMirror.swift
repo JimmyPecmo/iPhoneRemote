@@ -12,6 +12,12 @@ final class ScreenMirror {
     var status: ((String) -> Void)?
     var running: Bool { process != nil }
     private var process: Process?
+    private var stopping = false
+    private var stopMessage = "Screen mirroring stopped."
+    private var disconnectTimer: Timer?
+    private var logOffset: UInt64 = 0
+    private var logTail = ""
+    private var previousConnections = -1
     private var reader: DispatchSourceRead?
     private var socketFD: Int32 = -1
     private var session = UUID()
@@ -46,7 +52,8 @@ final class ScreenMirror {
     }
 
     func start(executable: URL) {
-        stop(notify:false)
+        guard process == nil else { status?("Previous receiver is stopping. Please try again after it closes."); return }
+        stopping = false; logOffset = 0; logTail = ""; previousConnections = -1
         let id = UUID()
         session = id
         let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
@@ -84,17 +91,28 @@ final class ScreenMirror {
         source.setCancelHandler { Darwin.close(fd) }
         reader = source
         source.resume()
-        let pin = String(Int.random(in:1000...9999))
-        let randomMAC = ([UInt8(2)] + (0..<5).map { _ in UInt8.random(in:0...255) }).map { String(format:"%02x",$0) }.joined(separator:":")
+        // Keep a single receiver identity across restarts. Rotate the access
+        // password each time, but not the advertised device ID.
+        let pin = String(Int.random(in:100000...999999))
+        let defaults = UserDefaults.standard
+        let identityKey = "airplayStableDeviceID-v2"
+        let mac: String
+        if let saved = defaults.string(forKey:identityKey), saved.count == 17 {
+            mac = saved
+        } else {
+            mac = ([UInt8(2)] + (0..<5).map { _ in UInt8.random(in:0...255) }).map { String(format:"%02x",$0) }.joined(separator:":")
+            defaults.set(mac,forKey:identityKey)
+        }
         let p = Process()
         p.executableURL = executable
-        p.arguments = ["-rc","/dev/null","-n","iPhoneRemote Screen","-nh","-m",randomMAC,"-pin",pin,"-a","-fps","60","-vsync","no","-vrtp","pt=96 config-interval=1 ! udpsink host=127.0.0.1 port=\(port) sync=false async=false"]
+        p.arguments = ["-rc","/dev/null","-n","iPhoneRemote","-nh","-m",mac,"-pw",pin,"-d","-a","-fps","60","-vsync","no","-vrtp","pt=96 config-interval=1 ! udpsink host=127.0.0.1 port=\(port) sync=false async=false"]
         var env = ProcessInfo.processInfo.environment
         let contents = executable.deletingLastPathComponent().deletingLastPathComponent()
         let runtime = contents.appendingPathComponent("Resources/AirPlay")
         let plugins = runtime.appendingPathComponent("lib/gstreamer-1.0").path
         let registry = FileManager.default.temporaryDirectory.appendingPathComponent("iPhoneRemote-gst-registry-\(id.uuidString).bin")
         env["PATH"] = "/usr/bin:/bin"
+        env["G_MESSAGES_DEBUG"] = ""
         env["GST_PLUGIN_SYSTEM_PATH_1_0"] = plugins
         env["GST_PLUGIN_PATH_1_0"] = ""
         env["GST_PLUGIN_SYSTEM_PATH"] = plugins
@@ -137,7 +155,11 @@ final class ScreenMirror {
             let details = (errors.isEmpty ? lines.filter{ !$0.trimmingCharacters(in:.whitespaces).isEmpty } : errors).suffix(6).joined(separator:"\n")
             DispatchQueue.main.async {
                 guard let self = self, self.session == id else { return }
-                self.stop(notify:false)
+                let expected = self.stopping
+                let message = self.stopMessage
+                self.process = nil; self.stopping = false
+                self.clearPreview()
+                if expected || code == 0 { self.status?(expected ? message : "Screen receiver stopped."); return }
                 self.status?("AirPlay receiver exited (\(code)). " + (details.isEmpty ? "No diagnostic output." : String(details.prefix(1000))))
                 let alert = NSAlert()
                 alert.messageText = "Screen mirroring could not start"
@@ -153,7 +175,13 @@ final class ScreenMirror {
         do {
             try p.run()
             process = p
-            status?("On iPhone: Control Center → Screen Mirroring → iPhoneRemote Screen. PIN: \(pin)")
+            status?("On iPhone: Screen Mirroring → iPhoneRemote. Password: \(pin)")
+            let timer = Timer(timeInterval:0.5,repeats:true) { [weak self] _ in
+                guard let self = self, self.session == id, !self.stopping else { return }
+                self.pollDisconnect(logURL)
+            }
+            disconnectTimer = timer
+            RunLoop.main.add(timer,forMode:.common)
         } catch {
             try? log.close()
             try? FileManager.default.removeItem(at:logURL)
@@ -162,19 +190,65 @@ final class ScreenMirror {
         }
     }
 
-    func stop(notify:Bool = true) {
-        session = UUID()
-        if let p = process, p.isRunning { p.terminate() }
-        process = nil
+    // Debug connection-count messages are emitted by the pinned UxPlay
+    // version. Only auto-stop after video was actually displayed.
+    private func pollDisconnect(_ url: URL) {
+        guard let read = try? FileHandle(forReadingFrom:url) else { return }
+        defer { try? read.close() }
+        guard let size = try? read.seekToEnd(), size > logOffset else { return }
+        let from = max(logOffset,size > 65536 ? size-65536 : 0)
+        try? read.seek(toOffset:from)
+        guard let data = try? read.readToEnd() else { return }
+        logOffset = size
+        let combined = logTail + String(decoding:data,as:UTF8.self)
+        var lines = combined.components(separatedBy:"\n")
+        logTail = String((lines.popLast() ?? "").suffix(2048))
+        for line in lines {
+            if let range = line.range(of:"Open connections:"),
+               let count = Int(line[range.upperBound...].trimmingCharacters(in:.whitespacesAndNewlines)) {
+                previousConnections = count
+            }
+        }
+        if announced && previousConnections == 0 {
+            stop(message:"iPhone disconnected. Screen mirroring stopped.")
+        }
+    }
+
+    private func clearPreview() {
+        disconnectTimer?.invalidate(); disconnectTimer = nil
         reader?.cancel(); reader = nil; socketFD = -1
         units.removeAll(); fragment = nil; timestamp = nil; sequence = nil; damaged = false
         sps = nil; pps = nil; format = nil; needKeyframe = true; announced = false
         layer.flushAndRemoveImage(); layer.isHidden = true
-        if notify { status?("Screen mirroring stopped. Bluetooth control is still available.") }
+    }
+
+    func stop(notify:Bool = true, message:String = "Screen mirroring stopped. Bluetooth control is still available.") {
+        clearPreview()
+        guard let p = process else { if notify { status?(message) }; return }
+        guard !stopping else { return }
+        stopping = true; stopMessage = message
+        if notify { status?("Stopping screen receiver…") }
+        if p.isRunning { p.terminate() }
+        // Do not start another helper until the old one has exited. Allow
+        // Bonjour to unregister gracefully, then enforce termination if stuck.
+        DispatchQueue.main.asyncAfter(deadline:.now()+3) { [weak self, weak p] in
+            guard let self = self, let p = p, self.process === p, self.stopping, p.isRunning else { return }
+            Darwin.kill(p.processIdentifier,SIGKILL)
+        }
+    }
+
+    func shutdown() {
+        stop(notify:false)
+        // App termination cannot rely on a future main-queue callback.
+        if let p = process, p.isRunning {
+            let deadline = Date().addingTimeInterval(1)
+            while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval:0.025) }
+            if p.isRunning { Darwin.kill(p.processIdentifier,SIGKILL) }
+        }
     }
 
     private func packet(_ b:[UInt8]) {
-        guard b.count >= 12, b[0] >> 6 == 2, b[1] & 0x7F == 96 else { return }
+        guard !stopping, b.count >= 12, b[0] >> 6 == 2, b[1] & 0x7F == 96 else { return }
         var offset = 12 + Int(b[0] & 0x0F)*4
         guard offset <= b.count else { return }
         if b[0] & 0x10 != 0 {
