@@ -105,7 +105,7 @@ final class ScreenMirror {
         }
         let p = Process()
         p.executableURL = executable
-        p.arguments = ["-rc","/dev/null","-n","iPhoneRemote","-nh","-m",mac,"-pw",pin,"-d","-a","-fps","60","-vsync","no","-vrtp","pt=96 config-interval=1 ! udpsink host=127.0.0.1 port=\(port) sync=false async=false"]
+        p.arguments = ["-rc","/dev/null","-n","iPhoneRemote","-nh","-m",mac,"-pw",pin,"-d","1","-a","-fps","60","-vsync","no","-vrtp","pt=96 config-interval=1 ! udpsink host=127.0.0.1 port=\(port) sync=false async=false"]
         var env = ProcessInfo.processInfo.environment
         let contents = executable.deletingLastPathComponent().deletingLastPathComponent()
         let runtime = contents.appendingPathComponent("Resources/AirPlay")
@@ -150,7 +150,7 @@ final class ScreenMirror {
             let lines = output.replacingOccurrences(of:pin,with:"[PIN]").components(separatedBy:.newlines)
             let errors = lines.filter { line in
                 let lower = line.lowercased()
-                return lower.contains("error") || lower.contains("not found") || lower.contains("failed") || lower.contains("invalid") || lower.contains("missing") || lower.contains("denied") || lower.contains("cannot")
+                return lower.contains("error") || lower.contains("not found") || lower.contains("failed") || lower.contains("invalid") || lower.contains("missing") || lower.contains("denied") || lower.contains("cannot") || lower.contains("authentication failure")
             }
             let details = (errors.isEmpty ? lines.filter{ !$0.trimmingCharacters(in:.whitespaces).isEmpty } : errors).suffix(6).joined(separator:"\n")
             DispatchQueue.main.async {
@@ -203,13 +203,15 @@ final class ScreenMirror {
         let combined = logTail + String(decoding:data,as:UTF8.self)
         var lines = combined.components(separatedBy:"\n")
         logTail = String((lines.popLast() ?? "").suffix(2048))
+        var disconnected = false
         for line in lines {
             if let range = line.range(of:"Open connections:"),
                let count = Int(line[range.upperBound...].trimmingCharacters(in:.whitespacesAndNewlines)) {
+                if count == 0 && previousConnections > 0 { disconnected = true }
                 previousConnections = count
             }
         }
-        if announced && previousConnections == 0 {
+        if announced && disconnected && previousConnections == 0 {
             stop(message:"iPhone disconnected. Screen mirroring stopped.")
         }
     }
