@@ -701,6 +701,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let connectionLabel = NSTextField(labelWithString:"")
     private let captureHint = PhoneHintView(labelWithString:"")
     private let phoneMenuButton = NSButton(title:"⋯",target:nil,action:nil)
+    private var useAirPlayPassword = true
     private var connecting = false
     private var padOnly = false
     private var hintGeneration = 0
@@ -863,7 +864,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !setupPanel.isHidden {
             setupTitle.stringValue = connecting ? "Connect your iPhone" : "iPhoneRemote"
             setupText.stringValue = connecting
-                ? (hid.connected ? "Open Control Center on your iPhone. Tap Screen Mirroring and choose iPhoneRemote Display." : "Pair your iPhone in Bluetooth settings with AssistiveTouch enabled. Then open Control Center → Screen Mirroring → iPhoneRemote Display.")
+                ? (hid.connected ? "Open Control Center on your iPhone. Tap Screen Mirroring and choose the receiver shown below." : "Pair your iPhone in Bluetooth settings with AssistiveTouch enabled. Then open Control Center → Screen Mirroring and select the receiver shown below.")
                 : "Your iPhone, right on your Mac."
             connectButton.title = connecting ? "Connecting…" : "Connect iPhone"
             connectButton.isEnabled = !connecting
@@ -906,6 +907,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         else { mirrorStatus.stringValue = "" }
         refreshPhone()
     }
+    @objc func switchAirPlayAuthentication() {
+        guard !mirror.running else {
+            let alert = NSAlert()
+            alert.messageText = "Stop mirroring first"
+            alert.informativeText = "Stop the current receiver before switching authentication methods."
+            alert.runModal()
+            return
+        }
+        useAirPlayPassword.toggle()
+        connecting = false
+        mirrorStatus.stringValue = useAirPlayPassword ? "Password mode selected." : "PIN pairing mode selected."
+        refreshPhone()
+    }
     @objc func showPadOnly() {
         padOnly = true; connecting = false; refreshPhone()
         if !hid.connected { hid.start() }
@@ -923,6 +937,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if mirror.running { add("Stop mirroring",#selector(disconnectPhone)) }
         else { add("Connect iPhone",#selector(connectPhone)) }
+        add(useAirPlayPassword ? "Use PIN pairing instead" : "Use password authentication instead",#selector(switchAirPlayAuthentication))
         add("Pair Bluetooth",#selector(startPairing))
         if padOnly && mirror.layer.isHidden { add("Return to setup",#selector(disconnectPhone)) }
         else { add("Control without mirroring",#selector(showPadOnly)) }
@@ -977,7 +992,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             mirrorStatus.stringValue = "Screen receiver missing from this build. Please download the complete app ZIP."
             connecting = false; refreshPhone(); return
         }
-        mirror.start(executable:executable)
+        mirror.start(executable:executable,usePassword:useAirPlayPassword)
         refreshPhone()
     }
     @objc func showSettings() {
