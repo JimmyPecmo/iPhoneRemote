@@ -794,7 +794,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         captureHint.backgroundColor = NSColor(calibratedWhite:0.05,alpha:0.82)
         captureHint.wantsLayer = true; captureHint.layer?.cornerRadius = 9; captureHint.layer?.masksToBounds = true
         captureHint.isHidden = true
-        for view in [strip,pad,setupPanel,captureHint] { root.addSubview(view) }
+        root.addSubview(strip)
+        root.addSubview(pad)
+        root.addSubview(setupPanel)
+        root.addSubview(captureHint)
         NSLayoutConstraint.activate([
             strip.topAnchor.constraint(equalTo:root.topAnchor,constant:3),
             strip.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:14),
