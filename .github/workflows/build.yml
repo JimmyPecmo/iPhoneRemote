@@ -63,22 +63,52 @@ jobs:
         with:
           path: ${{ runner.temp }}/arm-deps
           key: arm-deps-macos14-libplist-2.7.0-openssl-3.5.9-v1
-      - name: Install GStreamer universal SDK and build receiver
+      - name: Restore GStreamer SDK installers
+        id: gst-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/gst-packages
+          key: gstreamer-universal-1.26.9-pkg-v1
+      - name: Download and verify GStreamer SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          GST_VERSION=1.26.9
+          base="https://gstreamer.freedesktop.org/data/pkg/macos/$GST_VERSION"
+          mkdir -p "$RUNNER_TEMP/gst-packages"
+          cd "$RUNNER_TEMP/gst-packages"
+          for pkg in "gstreamer-1.0-$GST_VERSION-universal.pkg" "gstreamer-1.0-devel-$GST_VERSION-universal.pkg"; do
+            if [ ! -f "$pkg" ]; then curl -fsSL --retry 3 "$base/$pkg" -o "$pkg"; fi
+            if [ ! -f "$pkg.sha256sum" ]; then curl -fsSL --retry 3 "$base/$pkg.sha256sum" -o "$pkg.sha256sum"; fi
+            shasum -a 256 -c "$pkg.sha256sum"
+          done
+      - name: Cache verified GStreamer installers
+        if: steps.gst-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/gst-packages
+          key: gstreamer-universal-1.26.9-pkg-v1
+      - name: Install GStreamer SDK and build receiver
         shell: bash
         run: |
           set -euo pipefail
           export ARM_DEPS_PREFIX="$RUNNER_TEMP/arm-deps"
           export MACOSX_DEPLOYMENT_TARGET=14.0
           export GST_FRAMEWORK=/Library/Frameworks/GStreamer.framework
-          GST_VERSION=1.26.9
-          base="https://gstreamer.freedesktop.org/data/pkg/macos/$GST_VERSION"
-          cd "$RUNNER_TEMP"
-          for pkg in "gstreamer-1.0-$GST_VERSION-universal.pkg" "gstreamer-1.0-devel-$GST_VERSION-universal.pkg"; do
-            curl -fL --retry 3 "$base/$pkg" -o "$pkg"
-            curl -fL --retry 3 "$base/$pkg.sha256sum" -o "$pkg.sha256sum"
-            shasum -a 256 -c "$pkg.sha256sum"
-            sudo installer -pkg "$pkg" -target /
+          for pkg in "$RUNNER_TEMP/gst-packages/"*.pkg; do
+            # Install runtime before development files, below.
+            if [[ "$(basename "$pkg")" != *-devel-* ]]; then sudo installer -pkg "$pkg" -target /; fi
           done
+          sudo installer -pkg "$RUNNER_TEMP/gst-packages/gstreamer-1.0-devel-1.26.9-universal.pkg" -target /
+          GST_LIB_DIR="$GST_FRAMEWORK/Versions/1.0/lib"
+          if [ ! -f "$GST_LIB_DIR/libgstsdp-1.0.dylib" ]; then
+            GST_LIB_DIR="$GST_FRAMEWORK/Libraries"
+          fi
+          test -f "$GST_LIB_DIR/libgstsdp-1.0.dylib"
+          for library in gstsdp-1.0 gstvideo-1.0 gstapp-1.0 gstreamer-1.0 glib-2.0 gobject-2.0; do
+            lipo "$GST_LIB_DIR/lib$library.dylib" -verify_arch arm64
+          done
+          echo "Using GStreamer libraries in $GST_LIB_DIR"
           cd "$GITHUB_WORKSPACE"
           export PKG_CONFIG_LIBDIR="$ARM_DEPS_PREFIX/opt/libplist/lib/pkgconfig:$ARM_DEPS_PREFIX/opt/openssl@3/lib/pkgconfig:$GST_FRAMEWORK/Libraries/pkgconfig:$GST_FRAMEWORK/Versions/Current/lib/pkgconfig"
           export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
@@ -102,8 +132,9 @@ jobs:
             -DPKG_CONFIG_EXECUTABLE="$(command -v pkg-config)" \
             -DLIBPLIST="$ARM_DEPS_PREFIX/opt/libplist/lib/libplist-2.0.a" \
             -DLIBCRYPTO="$ARM_DEPS_PREFIX/opt/openssl@3/lib/libcrypto.a" \
-            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-headerpad_max_install_names"
-          cmake --build "$RUNNER_TEMP/uxplay-build" --parallel 3
+            -DCMAKE_EXE_LINKER_FLAGS="-L$GST_LIB_DIR -Wl,-rpath,$GST_LIB_DIR -Wl,-headerpad_max_install_names" \
+            -DCMAKE_LIBRARY_PATH="$GST_LIB_DIR"
+          cmake --build "$RUNNER_TEMP/uxplay-build" --parallel 3 --verbose
           mkdir -p dist
           python3 Scripts/bundle_airplay.py "$RUNNER_TEMP/uxplay-build/uxplay" dist/iPhoneRemote.app
           git -C "$RUNNER_TEMP/UxPlay" archive --format=tar.gz --prefix=UxPlay-1.73.7/ HEAD > dist/iPhoneRemote.app/Contents/Resources/AirPlay/Notices/UxPlay-1.73.7-source.tar.gz
