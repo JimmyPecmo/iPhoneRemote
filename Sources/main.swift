@@ -10,6 +10,20 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
     private var mouse: CBMutableCharacteristic!
     private var consumer: CBMutableCharacteristic!
     private var consumerUsage: UInt16 = 0
+    private var consumerTimer: Timer?
+    private var pendingMedia: [UInt16] = []
+    private var mediaPulseDown = false
+    var mediaReady: Bool {
+        guard let central = active, let consumer = consumer else { return false }
+        return consumer.subscribedCentrals?.contains(where: { $0.identifier == central.identifier }) == true
+    }
+    var inputStatus: String {
+        guard let central = active else { return "Not paired" }
+        func ready(_ c: CBMutableCharacteristic?) -> Bool {
+            c?.subscribedCentrals?.contains(where: { $0.identifier == central.identifier }) == true
+        }
+        return "Keyboard: \(ready(keyboard) ? "ready" : "waiting") · Mouse: \(ready(mouse) ? "ready" : "waiting") · Media: \(mediaReady ? "ready" : "NOT subscribed")"
+    }
     private var allowNewCentral = false
     private var typingTimer: Timer?
     private var typingBuffer: [(UInt8,UInt8)] = []
@@ -111,8 +125,13 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
             0x05,0x01,0x09,0x02,0xA1,0x01,0x85,0x02,0x09,0x01,0xA1,0x00,
             0x05,0x09,0x19,0x01,0x29,0x03,0x15,0x00,0x25,0x01,
             0x75,0x01,0x95,0x03,0x81,0x02,0x75,0x05,0x95,0x01,0x81,0x01,
-            0x05,0x01,0x09,0x30,0x09,0x31,0x09,0x38,0x15,0x81,0x25,0x7F,
-            0x75,0x08,0x95,0x03,0x81,0x06,0xC0,0xC0,
+            0x05,0x01,0x09,0x30,0x09,0x31,0x15,0x81,0x25,0x7F,
+            0x75,0x08,0x95,0x02,0x81,0x06,
+            // Wheel: 254 counts over 0.2 inch (1270 counts/inch).
+            // Unlike X/Y this describes a fine-resolution relative element.
+            0x09,0x38,0x35,0xF6,0x45,0x0A,0x65,0x13,0x55,0x0E,
+            0x75,0x08,0x95,0x01,0x81,0x06,
+            0x35,0x00,0x45,0x00,0x65,0x00,0x55,0x00,0xC0,0xC0,
             // Consumer controls: one 16-bit usage; zero releases.
             0x05,0x0C,0x09,0x01,0xA1,0x01,0x85,0x03,
             0x15,0x00,0x26,0xFF,0x03,0x19,0x00,0x2A,0xFF,0x03,
@@ -152,7 +171,7 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
         switch peripheral.state {
         case .poweredOn: if enabled { publish() } else { status?("Bluetooth ready. Click Start pairing.") }
         case .unauthorized: status?("Allow Bluetooth access in System Settings.")
-        case .poweredOff: published = false; publishing = false; pendingServices.removeAll(); active = nil; subscribers.removeAll(); queue.removeAll(); cancelTyping(); connectionChanged?(); status?("Bluetooth is off.")
+        case .poweredOff: published = false; publishing = false; pendingServices.removeAll(); active = nil; subscribers.removeAll(); queue.removeAll(); cancelTyping(); cancelMedia(); connectionChanged?(); status?("Bluetooth is off.")
         case .unsupported: status?("Bluetooth LE peripheral mode unavailable.")
         default: status?("Bluetooth initializing…")
         }
@@ -186,15 +205,16 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
             _ = manager.updateValue(Data(repeating: 0, count: c === keyboard ? 8 : (c === consumer ? 2 : 4)), for: c, onSubscribedCentrals: [central])
         }
         manager.stopAdvertising()
-        status?("Paired — click the control pad to send input.")
+        status?("Paired — " + inputStatus)
     }
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
         guard active?.identifier == central.identifier else { return }
+        status?("Connection — " + inputStatus)
         if keyboard.subscribedCentrals?.contains(where: { $0.identifier == central.identifier }) != true &&
             mouse.subscribedCentrals?.contains(where: { $0.identifier == central.identifier }) != true &&
             consumer.subscribedCentrals?.contains(where: { $0.identifier == central.identifier }) != true {
             active = nil; subscribers.removeAll(); queue.removeAll(); keys.removeAll(); buttons = 0; modifier = 0
-            consumerUsage = 0; cancelTyping(); connectionChanged?()
+            consumerUsage = 0; cancelTyping(); cancelMedia(); connectionChanged?()
             if enabled && InputPreferences.autoReconnect { advertise(); status?("Disconnected — advertising for your paired iPhone.") }
             else { status?("Disconnected — click Start pairing.") }
         }
@@ -246,8 +266,33 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
         send(consumerData(consumerUsage),consumer)
     }
     func consumerPulse(_ usage: UInt16) {
+        guard mediaReady else { status?("Media report not subscribed. Forget the device on iPhone and pair again. " + inputStatus); return }
+        guard pendingMedia.count < 20 else { return }
+        pendingMedia.append(usage)
+        if consumerTimer == nil {
+            let timer = Timer(timeInterval:0.065,repeats:true) { [weak self] _ in self?.advanceMedia() }
+            consumerTimer = timer
+            RunLoop.main.add(timer,forMode:.common)
+            advanceMedia()
+        }
+    }
+    private func advanceMedia() {
+        guard mediaReady else { cancelMedia(); return }
+        guard queue.isEmpty else { return }
+        if mediaPulseDown {
+            let usage = consumerUsage
+            consumerKey(usage,down:false)
+            mediaPulseDown = false
+            return
+        }
+        guard !pendingMedia.isEmpty else { consumerTimer?.invalidate(); consumerTimer = nil; return }
+        let usage = pendingMedia.removeFirst()
         consumerKey(usage,down:true)
-        consumerKey(usage,down:false)
+        mediaPulseDown = true
+        status?("Media sent: 0x" + String(usage,radix:16) + " · " + inputStatus)
+    }
+    private func cancelMedia() {
+        consumerTimer?.invalidate(); consumerTimer = nil; pendingMedia.removeAll(); mediaPulseDown = false
     }
     func chord(_ usage: UInt8, modifier mods: UInt8) {
         release()
@@ -286,7 +331,7 @@ final class HID: NSObject, CBPeripheralManagerDelegate {
         send(Data([buttons,byte(dx),byte(dy),byte(wheel)]),mouse)
     }
     func release() {
-        cancelTyping()
+        cancelTyping(); cancelMedia()
         keys.removeAll(); modifier = 0; buttons = 0; consumerUsage = 0
         // Drop stale queued motion before sending neutral state.
         queue.removeAll()
@@ -378,6 +423,14 @@ final class Pad: NSView {
     private var gestureEnded = false
     private var lastWheelTime: TimeInterval = 0
     private var wheelDirection = 0
+    private var smoothWheel = 0.0
+    private var scrollInputCount = 0
+    private var scrollSentCount = 0
+    private var scrollBusyCount = 0
+    private var lastScrollDiagnostic: TimeInterval = 0
+    var scrollDiagnostic: String {
+        "Trackpad events: \(scrollInputCount) · wheel reports: \(scrollSentCount) · BLE busy: \(scrollBusyCount)"
+    }
     private func finishSwipe() {
         if swipeActive { swipeActive = false; hid.pointer(button:1,down:false) }
         swipeX = 0; swipeY = 0
@@ -389,7 +442,7 @@ final class Pad: NSView {
     private func resetMotion() {
         finishSwipe()
         remainderX = 0; remainderY = 0; remainderScroll = 0
-        lastScrollTime = 0; lastWheelTime = 0; wheelDirection = 0; gestureEnded = false
+        lastScrollTime = 0; lastWheelTime = 0; wheelDirection = 0; gestureEnded = false; smoothWheel = 0
         scrollTimer?.invalidate(); scrollTimer = nil
     }
     func beginCapture() {
@@ -418,21 +471,26 @@ final class Pad: NSView {
             if (gestureEnded && abs(swipeX) < 1 && abs(swipeY) < 1) || idle > 0.12 {
                 finishSwipe()
             }
-        } else if abs(remainderScroll) >= 1 && idle < 0.12 {
-            // 60 Hz pacing, coalesced when several ticks arrive together.
-            // Never enqueue wheel reports: on BLE backpressure keep only the
-            // small, recent accumulator and try again on the next frame.
-            if now-lastWheelTime >= 1.0/65.0 {
-                let direction = remainderScroll > 0 ? 1 : -1
-                let step = direction * min(3,Int(abs(remainderScroll)))
-                if hid.tryScroll(wheel:step) {
-                    remainderScroll -= Double(step)
-                    lastWheelTime = now; wheelDirection = direction
+        } else if idle < 0.18 {
+            // Uniform 60 Hz frames. A small signed low-pass accumulator absorbs
+            // trackpad event batching without losing direction reversals.
+            let available = remainderScroll
+            smoothWheel = smoothWheel * 0.28 + available * 0.72
+            if abs(available) >= 1 && (lastWheelTime == 0 || now-lastWheelTime >= 0.012) {
+                let desired = gestureEnded ? available : smoothWheel
+                let step = Int(max(-40,min(40,desired)).rounded(.towardZero))
+                let bounded = (available > 0 ? 1 : -1) * min(abs(step),Int(abs(available)))
+                if bounded != 0 {
+                    if hid.tryScroll(wheel:bounded) {
+                        remainderScroll -= Double(bounded)
+                        smoothWheel -= Double(bounded)
+                        lastWheelTime = now; scrollSentCount += 1
+                    } else { scrollBusyCount += 1 }
                 }
             }
         }
-        if idle >= 0.12 || (gestureEnded && !swipeActive && abs(remainderScroll) < 1) {
-            remainderScroll = 0
+        if idle >= 0.18 || (gestureEnded && !swipeActive && abs(remainderScroll) < 1) {
+            remainderScroll = 0; smoothWheel = 0
             finishSwipe()
             scrollTimer?.invalidate(); scrollTimer = nil
         }
@@ -496,12 +554,12 @@ final class Pad: NSView {
     }
     private func functionKey(_ event:NSEvent, down:Bool) -> Bool {
         // Standard F-row fallback for keyboards that send ordinary F-key events.
-        let map: [UInt16:UInt16] = [122:0x70,120:0x6F,118:0x221,98:0xB6,100:0xCD,101:0xB5,109:0xE2,103:0xEA,111:0xE9]
+        let map: [UInt16:UInt16] = [122:0x70,120:0x6F,118:0x221,96:0xCF,98:0xB6,100:0xCD,101:0xB5,109:0xE2,103:0xEA,111:0xE9]
         if event.keyCode == 99 {
             if down && !event.isARepeat { hid.chord(43,modifier:8) }; return true
         }
         guard let usage = map[event.keyCode] else { return false }
-        if down && event.isARepeat { hid.consumerPulse(usage) } else { hid.consumerKey(usage,down:down) }
+        if down { hid.consumerPulse(usage) }
         return true
     }
     func systemKey(_ event:NSEvent) -> Bool {
@@ -543,7 +601,7 @@ final class Pad: NSView {
             resetMotion(); return
         }
         if e.phase.contains(.began) {
-            finishSwipe(); remainderScroll = 0; gestureEnded = false
+            finishSwipe(); remainderScroll = 0; smoothWheel = 0; gestureEnded = false
         }
         let momentum = !e.momentumPhase.isEmpty
         if momentum && (!InputPreferences.momentum || InputPreferences.swipe) { return }
@@ -568,15 +626,17 @@ final class Pad: NSView {
             } else if ended { finishSwipe() }
             return
         }
-        // Precise scrolling is in pixels; discrete scrolling is in wheel lines.
-        // At the 10% default, a trackpad tick is now about 16 pixels instead of 40.
-        let delta = e.hasPreciseScrollingDeltas ? Double(e.scrollingDeltaY)/1.6 : Double(e.deltaY)*10.0
+        // High-resolution counts: 3 per precise pixel at the 10% default.
+        // A discrete wheel detent is converted to 40 high-resolution counts.
+        let delta = e.hasPreciseScrollingDeltas ? Double(e.scrollingDeltaY)*30 : Double(e.deltaY)*400
         let scaled = delta * InputPreferences.scroll * direction
         if scaled != 0 {
-            if remainderScroll * scaled < 0 { remainderScroll = 0; lastWheelTime = 0 }
-            remainderScroll = max(-5,min(5,remainderScroll+scaled))
+            scrollInputCount += 1
+            // A signed accumulator naturally cancels opposite motion; no
+            // resetting on individual noisy deltas, and no idle bursts.
+            remainderScroll = max(-100,min(100,remainderScroll+scaled))
             lastScrollTime = now; gestureEnded = false
-            startScrollTimer(); drainScroll()
+            startScrollTimer()
         }
         if ended { gestureEnded = true }
     }
@@ -627,11 +687,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let stop = NSButton(title:"Stop",target:self,action:#selector(stopPairing))
         let fullScreen = NSButton(title:"Full Screen Control Pad",target:self,action:#selector(togglePadFullScreen))
         let paste = NSButton(title:"Type Clipboard",target:self,action:#selector(typeClipboard))
+        let diagnostic = NSButton(title:"Input Status",target:self,action:#selector(showInputStatus))
         let actions = NSButton(title:"Quick Actions",target:self,action:#selector(showActions(_:)))
         let buttons = NSStackView(views:[start,stop,fullScreen]); buttons.orientation = .horizontal; buttons.spacing = 8
         let instructions = NSTextField(wrappingLabelWithString:"On iPhone, open Settings > Accessibility > Touch > AssistiveTouch and enable it for mouse input. Pair in Bluetooth settings.")
         instructions.textColor = .secondaryLabelColor
-        let extras = NSStackView(views:[actions,paste]); extras.orientation = .horizontal; extras.spacing = 8
+        let extras = NSStackView(views:[actions,paste,diagnostic]); extras.orientation = .horizontal; extras.spacing = 8
         let stack = NSStackView(views:[title,subtitle,status,buttons,extras,pad,instructions])
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -713,7 +774,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let root = NSView(); settings.contentView = root
         let heading = NSTextField(labelWithString:"Control Pad")
         heading.font = .systemFont(ofSize:21,weight:.semibold)
-        let description = NSTextField(wrappingLabelWithString:"Change pointer and scroll speed. Preferences are saved automatically.")
+        let description = NSTextField(wrappingLabelWithString:"High-resolution trackpad scroll. To route physical media keys without Accessibility permission, use Fn/Globe + F1–F12 or enable standard function keys in macOS Keyboard Shortcuts.")
         description.textColor = .secondaryLabelColor
         mouseSlider.target = self; mouseSlider.action = #selector(saveSettings); mouseSlider.isContinuous = true
         scrollSlider.target = self; scrollSlider.action = #selector(saveSettings); scrollSlider.isContinuous = true
@@ -781,6 +842,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidResignActive(_ notification:Notification) {
         pad.endCapture(); window.makeFirstResponder(nil)
         exitImmersive(restoreMain:false); hid.release()
+    }
+    @objc func showInputStatus() {
+        let alert = NSAlert()
+        alert.messageText = "Bluetooth input diagnostics"
+        alert.informativeText = hid.inputStatus + "\n" + pad.scrollDiagnostic + "\n\nIf Media is not subscribed, forget the old Bluetooth device on iPhone, quit both old and new app copies, launch this build, and pair again.\n\nIf the physical keys still control your Mac, enable standard function keys in Mac System Settings > Keyboard > Keyboard Shortcuts > Function Keys, or hold Fn/Globe while pressing the key. Test Volume Up in Quick Actions first."
+        alert.runModal()
     }
     @objc func showMain() { NSApp.activate(ignoringOtherApps:true); window.makeKeyAndOrderFront(nil) }
     private func actionMenu() -> NSMenu {
