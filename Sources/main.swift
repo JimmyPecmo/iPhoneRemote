@@ -1056,6 +1056,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add("Pair Bluetooth",#selector(startPairing))
         if padOnly && mirror.layer.isHidden { add("Return to setup",#selector(disconnectPhone)) }
         else { add("Control without mirroring",#selector(showPadOnly)) }
+        let qualityItem = NSMenuItem(title:"Video quality",action:nil,keyEquivalent:"")
+        let qualityMenu = NSMenu()
+        for profile in MirrorQuality.allCases {
+            let item = NSMenuItem(title:profile.title,action:#selector(selectMirrorQuality(_:)),keyEquivalent:"")
+            item.target = self; item.tag = profile.rawValue
+            item.state = profile == MirrorQuality.selected ? .on : .off
+            qualityMenu.addItem(item)
+        }
+        qualityItem.submenu = qualityMenu; menu.addItem(qualityItem)
+        add("Video performance",#selector(showMirrorPerformance))
         add("Full screen",#selector(togglePadFullScreen))
         add(floating ? "Disable always on top" : "Keep above other windows",#selector(toggleFloating))
         menu.addItem(.separator())
@@ -1063,6 +1073,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add("Type Clipboard",#selector(typeClipboard)); add("Input Status",#selector(showInputStatus))
         add("Settings…",#selector(showSettings)); add("Close",#selector(closePhone))
         menu.popUp(positioning:nil,at:NSPoint(x:0,y:sender.bounds.minY),in:sender)
+    }
+    @objc func selectMirrorQuality(_ sender:NSMenuItem) {
+        guard let profile = MirrorQuality(rawValue:sender.tag), profile != MirrorQuality.selected else { return }
+        UserDefaults.standard.set(profile.rawValue,forKey:"mirrorQuality")
+        let alert = NSAlert()
+        alert.messageText = profile.title
+        alert.informativeText = (mirror.running ? "Stop mirroring and reconnect to apply the new quality setting. " : "This setting applies to the next connection. ") + "The iPhone determines the actual resolution and frame rate."
+        alert.addButton(withTitle:"OK"); alert.runModal()
+    }
+    @objc func showMirrorPerformance() {
+        let alert = NSAlert()
+        alert.messageText = "Video performance"
+        alert.informativeText = mirror.performanceSummary
+        alert.addButton(withTitle:"OK"); alert.runModal()
     }
     @objc func togglePadFullScreen() {
         if immersiveWindow != nil { exitImmersive(); return }
