@@ -412,6 +412,11 @@ final class Pad: NSView {
     private var focused = false
     var onExit: (() -> Void)?
     var onSettings: (() -> Void)?
+    weak var mirror: ScreenMirror?
+    override func layout() {
+        super.layout()
+        if let mirror = mirror, mirror.layer.superlayer === layer { mirror.resize(to:bounds) }
+    }
     private var remainderX = 0.0
     private var remainderY = 0.0
     private var remainderScroll = 0.0
@@ -647,6 +652,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var hid: HID!
     var pad: Pad!
     private var immersiveWindow: ImmersiveWindow?
+    private let mirror = ScreenMirror()
+    private let mirrorButton = NSButton(title:"Start Screen Mirroring",target:nil,action:nil)
+    private let mirrorStatus = NSTextField(wrappingLabelWithString:"Optional wireless screen preview · AirPlay over Wi-Fi")
     private var eventMonitor: Any?
     private var statusItem: NSStatusItem?
     private let naturalBox = NSButton(checkboxWithTitle:"Follow Mac scroll direction",target:nil,action:nil)
@@ -671,7 +679,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hid = HID()
         pad = Pad(hid:hid)
         pad.onSettings = { [weak self] in self?.showSettings() }
-        window = NSWindow(contentRect:NSRect(x:0,y:0,width:680,height:490),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+        window = NSWindow(contentRect:NSRect(x:0,y:0,width:760,height:730),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         window.isReleasedWhenClosed = false
         window.acceptsMouseMovedEvents = true
         window.title = "iPhoneRemote"; window.minSize = NSSize(width:480,height:340); window.delegate = self
@@ -692,8 +700,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let buttons = NSStackView(views:[start,stop,fullScreen]); buttons.orientation = .horizontal; buttons.spacing = 8
         let instructions = NSTextField(wrappingLabelWithString:"On iPhone, open Settings > Accessibility > Touch > AssistiveTouch and enable it for mouse input. Pair in Bluetooth settings.")
         instructions.textColor = .secondaryLabelColor
-        let extras = NSStackView(views:[actions,paste,diagnostic]); extras.orientation = .horizontal; extras.spacing = 8
-        let stack = NSStackView(views:[title,subtitle,status,buttons,extras,pad,instructions])
+        let extras = NSStackView(views:[actions,paste,diagnostic,mirrorButton]); extras.orientation = .horizontal; extras.spacing = 8
+        mirrorButton.target = self; mirrorButton.action = #selector(toggleMirroring)
+        mirrorStatus.textColor = .secondaryLabelColor; mirrorStatus.maximumNumberOfLines = 4
+        mirrorStatus.isSelectable = true
+        mirror.status = { [weak self] message in
+            guard let self = self else { return }
+            self.mirrorStatus.stringValue = message
+            self.mirrorButton.title = self.mirror.running ? "Stop Screen Mirroring" : "Start Screen Mirroring"
+        }
+        pad.mirror = mirror
+        mirror.attach(to:pad)
+        let stack = NSStackView(views:[title,subtitle,status,buttons,extras,mirrorStatus,pad,instructions])
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
@@ -706,6 +724,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             pad.heightAnchor.constraint(greaterThanOrEqualToConstant:100),
             status.widthAnchor.constraint(equalTo:stack.widthAnchor),
             status.heightAnchor.constraint(greaterThanOrEqualToConstant:58),
+            mirrorStatus.widthAnchor.constraint(equalTo:stack.widthAnchor),
             instructions.widthAnchor.constraint(equalTo:stack.widthAnchor)
         ])
         hid.status = { [weak self] text in
@@ -745,7 +764,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         largePad.isFullScreenPad = true
         largePad.onExit = { [weak self] in self?.exitImmersive() }
         largePad.onSettings = { [weak self] in self?.showSettings() }
+        largePad.mirror = mirror
         full.contentView = largePad
+        mirror.attach(to:largePad)
         immersiveWindow = full
         savedPresentation = NSApp.presentationOptions
         NSApp.presentationOptions = [.hideDock,.hideMenuBar]
@@ -760,8 +781,39 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         full.makeFirstResponder(nil); hid.release()
         NSApp.presentationOptions = savedPresentation ?? []
         savedPresentation = nil
+        mirror.attach(to:pad)
         full.orderOut(nil); full.close()
         if restoreMain { window.makeKeyAndOrderFront(nil); window.makeFirstResponder(nil) }
+    }
+    @objc func toggleMirroring() {
+        if mirror.running { mirror.stop(); return }
+        window.makeFirstResponder(nil); hid.release()
+        let defaults = UserDefaults.standard
+        let candidates = [defaults.string(forKey:"uxplayPath"),
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/uxplay").path,
+            "/opt/homebrew/bin/uxplay","/usr/local/bin/uxplay","/opt/local/bin/uxplay"].compactMap { $0 }
+        if let found = candidates.first(where:{ FileManager.default.isExecutableFile(atPath:$0) }) {
+            mirror.start(executable:URL(fileURLWithPath:found))
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "AirPlay receiver required"
+        alert.informativeText = "Screen mirroring uses UxPlay 1.73.7 or newer, installed separately on this Mac. No iPhone app is needed. See the repository's MIRRORING.md for setup, or select an existing UxPlay executable."
+        alert.addButton(withTitle:"Setup instructions")
+        alert.addButton(withTitle:"Choose executable…")
+        alert.addButton(withTitle:"Cancel")
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            NSWorkspace.shared.open(URL(string:"https://github.com/JimmyPecmo/iPhoneRemote/blob/main/MIRRORING.md")!)
+        } else if response == .alertSecondButtonReturn {
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
+            panel.message = "Choose the UxPlay command-line executable."
+            if panel.runModal() == .OK, let url = panel.url, FileManager.default.isExecutableFile(atPath:url.path) {
+                defaults.set(url.path,forKey:"uxplayPath")
+                mirror.start(executable:url)
+            }
+        }
     }
     @objc func showSettings() {
         exitImmersive()
@@ -912,10 +964,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let old = notification.object as? NSWindow { old.makeFirstResponder(nil) }
         hid.release()
     }
+    func windowWillClose(_ notification:Notification) {
+        if let closing = notification.object as? NSWindow, closing === window {
+            pad.endCapture(); hid.release(); mirror.stop()
+        }
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication) -> Bool { !InputPreferences.menuBar }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows:Bool) -> Bool { showMain(); return true }
     func applicationWillTerminate(_ notification:Notification) {
-        pad.endCapture(); exitImmersive(restoreMain:false); hid.stop()
+        pad.endCapture(); exitImmersive(restoreMain:false); mirror.stop(notify:false); hid.stop()
         if let monitor = eventMonitor { NSEvent.removeMonitor(monitor) }
     }
 }
