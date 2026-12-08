@@ -447,6 +447,57 @@ final class PhoneDragStrip: NSView {
     override func mouseDown(with event: NSEvent) { window?.performDrag(with:event) }
     override func mouseDragged(with event:NSEvent) {}
 }
+// Explicit resize handle for the borderless phone window. Native edge
+// resizing is also constrained by the window delegate.
+final class PhoneResizeGrip: NSView {
+    var onResize: ((NSRect,NSSize) -> Void)?
+    private var initialFrame: NSRect?
+    private var initialMouse = NSPoint.zero
+    override func acceptsFirstMouse(for event:NSEvent?) -> Bool { true }
+    override func resetCursorRects() { addCursorRect(bounds,cursor:.crosshair) }
+    override func mouseDown(with event:NSEvent) {
+        initialFrame = window?.frame; initialMouse = NSEvent.mouseLocation
+    }
+    override func mouseDragged(with event:NSEvent) {
+        guard let frame = initialFrame else { return }
+        let point = NSEvent.mouseLocation
+        onResize?(frame,NSSize(width:frame.width+point.x-initialMouse.x,height:frame.height+initialMouse.y-point.y))
+    }
+    override func mouseUp(with event:NSEvent) { initialFrame = nil }
+    override func draw(_ dirtyRect:NSRect) {
+        NSColor(calibratedWhite:0.62,alpha:0.9).setStroke()
+        let lines = NSBezierPath(); lines.lineWidth = 1.2
+        for offset in [CGFloat(4),CGFloat(8),CGFloat(12)] {
+            lines.move(to:NSPoint(x:bounds.maxX-offset,y:2))
+            lines.line(to:NSPoint(x:bounds.maxX-2,y:offset))
+        }
+        lines.stroke()
+    }
+}
+
+struct PhoneGeometry {
+    static let bezelWidth: CGFloat = 16
+    static let bezelHeight: CGFloat = 38
+    static let portraitRatio: CGFloat = 0.462
+    static func size(shortSide:CGFloat,ratio:CGFloat,available:NSSize,minimum:CGFloat) -> NSSize {
+        let r = max(0.25,min(4,ratio))
+        let shape = r >= 1 ? NSSize(width:r,height:1) : NSSize(width:1,height:1/r)
+        let maximum = max(1,min((available.width-bezelWidth)/shape.width,(available.height-bezelHeight)/shape.height))
+        let short = min(maximum,max(minimum,shortSide))
+        return NSSize(width:short*shape.width+bezelWidth,height:short*shape.height+bezelHeight)
+    }
+    static func shortSide(for size:NSSize,ratio:CGFloat) -> CGFloat {
+        return ratio >= 1 ? max(1,size.height-bezelHeight) : max(1,size.width-bezelWidth)
+    }
+    static func proposedShortSide(_ proposed:NSSize,from current:NSSize,ratio:CGFloat) -> CGFloat {
+        let w = max(1,proposed.width-bezelWidth), h = max(1,proposed.height-bezelHeight)
+        let oldW = max(1,current.width-bezelWidth), oldH = max(1,current.height-bezelHeight)
+        let fromWidth = ratio >= 1 ? w/ratio : w
+        let fromHeight = ratio >= 1 ? h : h*ratio
+        return abs(w/oldW-1) >= abs(h/oldH-1) ? fromWidth : fromHeight
+    }
+}
+
 final class PhoneHintView: NSTextField {
     override func hitTest(_ point:NSPoint) -> NSView? { nil }
 }
@@ -701,6 +752,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let connectionLabel = NSTextField(labelWithString:"")
     private let captureHint = PhoneHintView(labelWithString:"")
     private let phoneMenuButton = NSButton(title:"⋯",target:nil,action:nil)
+    private let fullScreenButton = NSButton(title:"⛶",target:nil,action:nil)
+    private let resizeGrip = PhoneResizeGrip()
+    private var phoneRatio = PhoneGeometry.portraitRatio
+    private var preferredShortSide: CGFloat = 300
+    private var applyingPhoneSize = false
     private var useAirPlayPassword = true
     private var connecting = false
     private var padOnly = false
@@ -732,13 +788,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         pad.onSettings = { [weak self] in self?.showSettings() }
         let visible = NSScreen.main?.visibleFrame.height ?? 800
         let height = min(760,max(520,visible-48))
-        let width = (height-34)*0.462+16
+        let width = (height-PhoneGeometry.bezelHeight)*PhoneGeometry.portraitRatio+PhoneGeometry.bezelWidth
+        preferredShortSide = width-PhoneGeometry.bezelWidth
         window = ImmersiveWindow(contentRect:NSRect(x:0,y:0,width:width,height:height),styleMask:[.borderless,.resizable],backing:.buffered,defer:false)
         window.isReleasedWhenClosed = false
         window.acceptsMouseMovedEvents = true
         window.title = "iPhoneRemote"
-        window.minSize = NSSize(width:260,height:530)
-        window.contentAspectRatio = NSSize(width:width,height:height)
+        window.minSize = NSSize(width:200,height:200)
         window.isOpaque = false; window.backgroundColor = .clear; window.hasShadow = true
         window.level = .floating
         window.delegate = self
@@ -757,12 +813,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         phoneMenuButton.target = self; phoneMenuButton.action = #selector(showPhoneMenu(_:))
         phoneMenuButton.isBordered = false; phoneMenuButton.font = .systemFont(ofSize:19,weight:.bold)
         phoneMenuButton.toolTip = "Phone menu"
-        for view in [close,caption,phoneMenuButton] { view.translatesAutoresizingMaskIntoConstraints = false; strip.addSubview(view) }
+        fullScreenButton.target = self; fullScreenButton.action = #selector(togglePadFullScreen)
+        fullScreenButton.isBordered = false; fullScreenButton.font = .systemFont(ofSize:16,weight:.medium)
+        fullScreenButton.toolTip = "Full screen"
+        if let image = NSImage(systemSymbolName:"arrow.up.left.and.arrow.down.right",accessibilityDescription:"Full screen") {
+            fullScreenButton.image = image; fullScreenButton.imagePosition = .imageOnly
+        }
+        for view in [close,caption,fullScreenButton,phoneMenuButton] { view.translatesAutoresizingMaskIntoConstraints = false; strip.addSubview(view) }
         // The screen is the entire input surface, with a rounded clipping mask.
         pad.phoneStyle = true; pad.translatesAutoresizingMaskIntoConstraints = false
         pad.layer?.cornerRadius = 28; pad.layer?.masksToBounds = true
         pad.mirror = mirror; mirror.attach(to:pad)
         pad.onCaptureChanged = { [weak self] captured in
+            self?.resizeGrip.isHidden = captured
             if captured { self?.hideCaptureHint() } else { self?.showCaptureHint() }
         }
         setupPanel.wantsLayer = true; setupPanel.translatesAutoresizingMaskIntoConstraints = false
@@ -799,6 +862,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         root.addSubview(pad)
         root.addSubview(setupPanel)
         root.addSubview(captureHint)
+        resizeGrip.translatesAutoresizingMaskIntoConstraints = false
+        resizeGrip.toolTip = "Drag to resize"
+        resizeGrip.onResize = { [weak self] frame,size in self?.resizePhone(from:frame,proposed:size) }
+        root.addSubview(resizeGrip)
         NSLayoutConstraint.activate([
             strip.topAnchor.constraint(equalTo:root.topAnchor,constant:3),
             strip.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:14),
@@ -809,6 +876,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             caption.centerXAnchor.constraint(equalTo:strip.centerXAnchor), caption.centerYAnchor.constraint(equalTo:strip.centerYAnchor),
             phoneMenuButton.trailingAnchor.constraint(equalTo:strip.trailingAnchor), phoneMenuButton.centerYAnchor.constraint(equalTo:strip.centerYAnchor),
             phoneMenuButton.widthAnchor.constraint(equalToConstant:28),
+            fullScreenButton.trailingAnchor.constraint(equalTo:phoneMenuButton.leadingAnchor,constant:-3),
+            fullScreenButton.centerYAnchor.constraint(equalTo:strip.centerYAnchor), fullScreenButton.widthAnchor.constraint(equalToConstant:25),
+            caption.trailingAnchor.constraint(lessThanOrEqualTo:fullScreenButton.leadingAnchor,constant:-3),
             pad.topAnchor.constraint(equalTo:strip.bottomAnchor,constant:2),
             pad.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:8), pad.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-8),
             pad.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-8),
@@ -822,8 +892,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             captureHint.centerXAnchor.constraint(equalTo:pad.centerXAnchor),
             captureHint.bottomAnchor.constraint(equalTo:pad.bottomAnchor,constant:-22),
             captureHint.widthAnchor.constraint(lessThanOrEqualTo:pad.widthAnchor,constant:-18),
-            captureHint.heightAnchor.constraint(equalToConstant:28)
+            captureHint.heightAnchor.constraint(equalToConstant:28),
+            resizeGrip.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-4), resizeGrip.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:4),
+            resizeGrip.widthAnchor.constraint(equalToConstant:18), resizeGrip.heightAnchor.constraint(equalToConstant:18)
         ])
+        mirror.videoSizeChanged = { [weak self] dimensions in self?.updatePhoneAspect(dimensions) }
         mirror.status = { [weak self] message in
             guard let self = self else { return }
             self.mirrorStatus.stringValue = message
@@ -856,9 +929,51 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         refreshMenuBar()
         if InputPreferences.autoReconnect && UserDefaults.standard.string(forKey:"pairedCentral") != nil { hid.start(manual:false) }
     }
+    private var phoneAvailable: NSRect {
+        (window.screen ?? NSScreen.main)?.visibleFrame.insetBy(dx:8,dy:8) ?? NSRect(x:0,y:0,width:1200,height:800)
+    }
+    private var phoneMinimum: CGFloat { mirror.videoSize == nil && !padOnly ? 245 : 145 }
+    private func updatePhoneAspect(_ dimensions:CGSize?) {
+        guard window != nil else { return }
+        let newRatio = dimensions.map { max(0.25,min(4,$0.width/$0.height)) } ?? PhoneGeometry.portraitRatio
+        // Ignore tiny encoder aperture differences; orientation comes from the actual video.
+        guard abs(newRatio-phoneRatio) > 0.005 else { return }
+        phoneRatio = newRatio
+        let available = phoneAvailable
+        let size = PhoneGeometry.size(shortSide:preferredShortSide,ratio:phoneRatio,available:available.size,minimum:phoneMinimum)
+        let old = window.frame
+        let x = min(max(old.midX-size.width/2,available.minX),max(available.minX,available.maxX-size.width))
+        let y = min(max(old.midY-size.height/2,available.minY),max(available.minY,available.maxY-size.height))
+        applyingPhoneSize = true
+        window.setFrame(NSRect(origin:NSPoint(x:x,y:y),size:size),display:true)
+        applyingPhoneSize = false
+    }
+    private func resizePhone(from frame:NSRect,proposed:NSSize) {
+        guard immersiveWindow == nil else { return }
+        let available = phoneAvailable
+        let room = NSSize(width:max(1,available.maxX-frame.minX),height:max(1,frame.maxY-available.minY))
+        let short = PhoneGeometry.proposedShortSide(proposed,from:frame.size,ratio:phoneRatio)
+        let size = PhoneGeometry.size(shortSide:short,ratio:phoneRatio,available:room,minimum:phoneMinimum)
+        preferredShortSide = PhoneGeometry.shortSide(for:size,ratio:phoneRatio)
+        applyingPhoneSize = true
+        window.setFrame(NSRect(x:frame.minX,y:frame.maxY-size.height,width:size.width,height:size.height),display:true)
+        applyingPhoneSize = false
+    }
+    func windowWillResize(_ sender:NSWindow,to frameSize:NSSize) -> NSSize {
+        guard sender === window, !applyingPhoneSize else { return frameSize }
+        let short = PhoneGeometry.proposedShortSide(frameSize,from:sender.frame.size,ratio:phoneRatio)
+        return PhoneGeometry.size(shortSide:short,ratio:phoneRatio,available:phoneAvailable.size,minimum:phoneMinimum)
+    }
+    func windowDidResize(_ notification:Notification) {
+        guard let resized = notification.object as? NSWindow,resized === window,!applyingPhoneSize else { return }
+        preferredShortSide = PhoneGeometry.shortSide(for:resized.frame.size,ratio:phoneRatio)
+    }
     private func refreshPhone() {
         guard window != nil else { return }
         let live = !mirror.layer.isHidden
+        fullScreenButton.isEnabled = live || padOnly
+        resizeGrip.isHidden = pad.isControlling
+        if !live && !padOnly && immersiveWindow != nil { exitImmersive() }
         setupPanel.isHidden = live || padOnly
         connectionLabel.stringValue = (hid.connected ? "Bluetooth connected" : "Bluetooth not connected") + (mirror.running ? "  ·  AirPlay on" : "")
         if !setupPanel.isHidden {
@@ -951,12 +1066,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc func togglePadFullScreen() {
         if immersiveWindow != nil { exitImmersive(); return }
-        guard let screen = window.screen ?? NSScreen.main else { return }
+        guard (!mirror.layer.isHidden || padOnly), let screen = window.screen ?? NSScreen.main else { return }
         window.makeFirstResponder(nil); hid.release()
         let full = ImmersiveWindow(contentRect:screen.frame,styleMask:[.borderless],backing:.buffered,defer:false,screen:screen)
         full.isReleasedWhenClosed = false
         full.setFrame(screen.frame,display:true)
         full.collectionBehavior = [.moveToActiveSpace]
+        full.backgroundColor = .black
+        full.level = .floating
         full.acceptsMouseMovedEvents = true
         full.delegate = self
         let largePad = Pad(hid:hid)
@@ -970,6 +1087,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         savedPresentation = NSApp.presentationOptions
         NSApp.presentationOptions = [.hideDock,.hideMenuBar]
         full.makeKeyAndOrderFront(nil)
+        window.orderOut(nil)
         full.makeFirstResponder(largePad)
         largePad.beginCapture()
     }
@@ -983,6 +1101,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mirror.attach(to:pad)
         full.orderOut(nil); full.close()
         if restoreMain { window.makeKeyAndOrderFront(nil); window.makeFirstResponder(nil); refreshPhone() }
+        else { window.orderFront(nil) }
     }
     @objc func toggleMirroring() {
         if mirror.running { mirror.stop(); return }
@@ -1190,7 +1309,13 @@ if CommandLine.arguments.contains("--self-test") {
     expect(wheel.next(at:1.04) == nil,"Wheel spacing")
     expect(wheel.next(at:1.06) == -1,"Wheel reversal")
     wheel.discard(); expect(wheel.next(at:2) == nil,"Wheel idle discard")
-    print("iPhoneRemote input encoding and wheel pacing self-tests passed")
+    let portrait = PhoneGeometry.size(shortSide:300,ratio:0.5,available:NSSize(width:1000,height:1000),minimum:145)
+    let landscape = PhoneGeometry.size(shortSide:300,ratio:2,available:NSSize(width:1000,height:1000),minimum:145)
+    expect(portrait.width == 316 && portrait.height == 638,"Portrait bezel geometry")
+    expect(landscape.width == 616 && landscape.height == 338,"Landscape bezel geometry")
+    let fitted = PhoneGeometry.size(shortSide:500,ratio:2,available:NSSize(width:800,height:500),minimum:145)
+    expect(fitted.width <= 800 && fitted.height <= 500,"Landscape fits screen")
+    print("iPhoneRemote input encoding, wheel pacing and phone geometry self-tests passed")
 } else {
     let app = NSApplication.shared
     let delegate = App()
