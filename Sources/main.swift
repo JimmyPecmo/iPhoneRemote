@@ -441,12 +441,24 @@ struct WheelPacer {
     mutating func discard() { pending = 0; lead = 0; primed = false }
 }
 
+// The small top bezel remains a draggable Mac window handle without
+// putting utility controls around the mirrored display.
+final class PhoneDragStrip: NSView {
+    override func mouseDown(with event: NSEvent) { window?.performDrag(with:event) }
+    override func mouseDragged(with event:NSEvent) {}
+}
+final class PhoneHintView: NSTextField {
+    override func hitTest(_ point:NSPoint) -> NSView? { nil }
+}
+
 final class Pad: NSView {
     let hid: HID
     private var tracking: NSTrackingArea?
     private var focused = false
     var onExit: (() -> Void)?
     var onSettings: (() -> Void)?
+    var onCaptureChanged: ((Bool) -> Void)?
+    var phoneStyle = false
     weak var mirror: ScreenMirror?
     override func layout() {
         super.layout()
@@ -474,7 +486,7 @@ final class Pad: NSView {
     private var cursorLocked = false
     private var cursorHidden = false
     private var captureAttempted = false
-    var isControlling: Bool { focused && window?.isKeyWindow == true }
+    var isControlling: Bool { focused && captureAttempted && window?.isKeyWindow == true }
     private func resetMotion() {
         finishSwipe()
         remainderX = 0; remainderY = 0; wheel = WheelPacer()
@@ -482,16 +494,19 @@ final class Pad: NSView {
         scrollTimer?.invalidate(); scrollTimer = nil
     }
     func beginCapture() {
-        guard isControlling, !captureAttempted else { return }
+        guard focused, window?.isKeyWindow == true, hid.connected, !captureAttempted else { return }
         captureAttempted = true
         if InputPreferences.lock { cursorLocked = CGAssociateMouseAndMouseCursorPosition(0) == .success }
         if InputPreferences.hide && (cursorLocked || !InputPreferences.lock) { NSCursor.hide(); cursorHidden = true }
+        onCaptureChanged?(true)
     }
     func endCapture() {
         if cursorLocked { _ = CGAssociateMouseAndMouseCursorPosition(1); cursorLocked = false }
         if cursorHidden { NSCursor.unhide(); cursorHidden = false }
+        let hadCapture = captureAttempted
         captureAttempted = false
         resetMotion()
+        if hadCapture { onCaptureChanged?(false) }
     }
     deinit { endCapture() }
     private func drainScroll() {
@@ -543,6 +558,10 @@ final class Pad: NSView {
         super.updateTrackingAreas()
     }
     override func draw(_ dirtyRect: NSRect) {
+        if phoneStyle {
+            NSColor.black.setFill(); dirtyRect.fill()
+            if mirror?.layer.isHidden == false { return }
+        }
         (focused ? NSColor.controlAccentColor.withAlphaComponent(0.12) : NSColor.controlBackgroundColor).setFill()
         let box = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 16, yRadius: 16)
         box.fill()
@@ -568,10 +587,12 @@ final class Pad: NSView {
         if event.keyCode == 43 && mods == .command {
             hid.release(); onSettings?(); return
         }
+        guard isControlling else { return }
         if InputPreferences.media && functionKey(event,down:true) { return }
         hid.flags(event); hid.key(event,down:true)
     }
     override func keyUp(with event: NSEvent) {
+        guard isControlling else { return }
         if InputPreferences.media && functionKey(event,down:false) { return }
         hid.key(event,down:false)
     }
@@ -594,9 +615,9 @@ final class Pad: NSView {
         if state == 0xA { hid.consumerPulse(usage) }
         return true
     }
-    override func flagsChanged(with event: NSEvent) { hid.flags(event) }
+    override func flagsChanged(with event: NSEvent) { if isControlling { hid.flags(event) } }
     private func motion(_ e:NSEvent) {
-        guard focused, !swipeActive else { return }
+        guard isControlling, !swipeActive else { return }
         // Avoid incidental trackpad pointer reports competing with wheel reports.
         if scrollTimer != nil && !gestureEnded && ProcessInfo.processInfo.systemUptime-lastScrollTime < 0.05 && !hid.primaryButtonDown { return }
         let dx = Self.whole(Double(e.deltaX)*InputPreferences.mouse,&remainderX)
@@ -617,9 +638,9 @@ final class Pad: NSView {
         finishSwipe()
         hid.pointer(button:1,down:true)
     }
-    override func mouseUp(with e:NSEvent) { if focused { hid.pointer(button:1,down:false) } }
-    override func rightMouseDown(with e:NSEvent) { if focused { finishSwipe(); hid.pointer(button:2,down:true) } }
-    override func rightMouseUp(with e:NSEvent) { if focused { hid.pointer(button:2,down:false) } }
+    override func mouseUp(with e:NSEvent) { if isControlling { hid.pointer(button:1,down:false) } }
+    override func rightMouseDown(with e:NSEvent) { if isControlling { finishSwipe(); hid.pointer(button:2,down:true) } }
+    override func rightMouseUp(with e:NSEvent) { if isControlling { hid.pointer(button:2,down:false) } }
     override func scrollWheel(with e:NSEvent) {
         guard isControlling, hid.connected else { return }
         if e.phase.contains(.cancelled) {
@@ -671,8 +692,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var pad: Pad!
     private var immersiveWindow: ImmersiveWindow?
     private let mirror = ScreenMirror()
-    private let mirrorButton = NSButton(title:"Start Screen Mirroring",target:nil,action:nil)
-    private let mirrorStatus = NSTextField(wrappingLabelWithString:"Optional wireless screen preview · AirPlay over Wi-Fi")
+    private let connectButton = NSButton(title:"Connect iPhone",target:nil,action:nil)
+    private let cancelButton = NSButton(title:"Cancel",target:nil,action:nil)
+    private let mirrorStatus = NSTextField(wrappingLabelWithString:"")
+    private let setupPanel = NSView()
+    private let setupTitle = NSTextField(labelWithString:"iPhoneRemote")
+    private let setupText = NSTextField(wrappingLabelWithString:"")
+    private let connectionLabel = NSTextField(labelWithString:"")
+    private let captureHint = PhoneHintView(labelWithString:"")
+    private let phoneMenuButton = NSButton(title:"⋯",target:nil,action:nil)
+    private var connecting = false
+    private var padOnly = false
+    private var hintGeneration = 0
+    private var floating = true
     private var eventMonitor: Any?
     private var statusItem: NSStatusItem?
     private let naturalBox = NSButton(checkboxWithTitle:"Follow Mac scroll direction",target:nil,action:nil)
@@ -697,58 +729,110 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hid = HID()
         pad = Pad(hid:hid)
         pad.onSettings = { [weak self] in self?.showSettings() }
-        window = NSWindow(contentRect:NSRect(x:0,y:0,width:760,height:730),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+        let visible = NSScreen.main?.visibleFrame.height ?? 800
+        let height = min(760,max(520,visible-48))
+        let width = (height-34)*0.462+16
+        window = ImmersiveWindow(contentRect:NSRect(x:0,y:0,width:width,height:height),styleMask:[.borderless,.resizable],backing:.buffered,defer:false)
         window.isReleasedWhenClosed = false
         window.acceptsMouseMovedEvents = true
-        window.title = "iPhoneRemote"; window.minSize = NSSize(width:480,height:340); window.delegate = self
-        window.collectionBehavior.insert(.fullScreenNone)
-        let root = NSView(); window.contentView = root
-        let title = NSTextField(labelWithString:"iPhoneRemote"); title.font = .systemFont(ofSize:28,weight:.bold)
-        let subtitle = NSTextField(wrappingLabelWithString:"Bluetooth keyboard and mouse · No iPhone app required")
-        subtitle.textColor = .secondaryLabelColor
-        status.font = .systemFont(ofSize:13,weight:.medium)
-        status.isSelectable = true
-        status.maximumNumberOfLines = 4
-        let start = NSButton(title:"Start pairing",target:self,action:#selector(startPairing))
-        let stop = NSButton(title:"Stop",target:self,action:#selector(stopPairing))
-        let fullScreen = NSButton(title:"Full Screen Control Pad",target:self,action:#selector(togglePadFullScreen))
-        let paste = NSButton(title:"Type Clipboard",target:self,action:#selector(typeClipboard))
-        let diagnostic = NSButton(title:"Input Status",target:self,action:#selector(showInputStatus))
-        let actions = NSButton(title:"Quick Actions",target:self,action:#selector(showActions(_:)))
-        let buttons = NSStackView(views:[start,stop,fullScreen]); buttons.orientation = .horizontal; buttons.spacing = 8
-        let instructions = NSTextField(wrappingLabelWithString:"On iPhone, open Settings > Accessibility > Touch > AssistiveTouch and enable it for mouse input. Pair in Bluetooth settings.")
-        instructions.textColor = .secondaryLabelColor
-        let extras = NSStackView(views:[actions,paste,diagnostic,mirrorButton]); extras.orientation = .horizontal; extras.spacing = 8
-        mirrorButton.target = self; mirrorButton.action = #selector(toggleMirroring)
-        mirrorStatus.textColor = .secondaryLabelColor; mirrorStatus.maximumNumberOfLines = 4
-        mirrorStatus.isSelectable = true
+        window.title = "iPhoneRemote"
+        window.minSize = NSSize(width:260,height:530)
+        window.contentAspectRatio = NSSize(width:width,height:height)
+        window.isOpaque = false; window.backgroundColor = .clear; window.hasShadow = true
+        window.level = .floating
+        window.delegate = self
+        window.collectionBehavior = [.fullScreenNone,.fullScreenAuxiliary]
+        let root = NSView(); root.wantsLayer = true
+        root.appearance = NSAppearance(named:.darkAqua)
+        root.layer?.backgroundColor = NSColor(calibratedWhite:0.065,alpha:1).cgColor
+        root.layer?.cornerRadius = 36; root.layer?.masksToBounds = true
+        root.layer?.borderWidth = 1.5; root.layer?.borderColor = NSColor(calibratedWhite:0.28,alpha:1).cgColor
+        window.contentView = root
+        let strip = PhoneDragStrip(); strip.translatesAutoresizingMaskIntoConstraints = false
+        let caption = NSTextField(labelWithString:"iPhoneRemote")
+        caption.font = .systemFont(ofSize:11,weight:.medium); caption.textColor = .secondaryLabelColor
+        let close = NSButton(title:"×",target:self,action:#selector(closePhone))
+        close.isBordered = false; close.font = .systemFont(ofSize:17,weight:.medium); close.toolTip = "Close phone"
+        phoneMenuButton.target = self; phoneMenuButton.action = #selector(showPhoneMenu(_:))
+        phoneMenuButton.isBordered = false; phoneMenuButton.font = .systemFont(ofSize:19,weight:.bold)
+        phoneMenuButton.toolTip = "Phone menu"
+        for view in [close,caption,phoneMenuButton] { view.translatesAutoresizingMaskIntoConstraints = false; strip.addSubview(view) }
+        // The screen is the entire input surface, with a rounded clipping mask.
+        pad.phoneStyle = true; pad.translatesAutoresizingMaskIntoConstraints = false
+        pad.layer?.cornerRadius = 28; pad.layer?.masksToBounds = true
+        pad.mirror = mirror; mirror.attach(to:pad)
+        pad.onCaptureChanged = { [weak self] captured in
+            if captured { self?.hideCaptureHint() } else { self?.showCaptureHint() }
+        }
+        setupPanel.wantsLayer = true; setupPanel.translatesAutoresizingMaskIntoConstraints = false
+        setupPanel.layer?.backgroundColor = NSColor(calibratedWhite:0.095,alpha:1).cgColor
+        setupPanel.layer?.cornerRadius = 28; setupPanel.layer?.masksToBounds = true
+        let phoneIcon = NSImageView()
+        phoneIcon.image = NSImage(systemSymbolName:"iphone",accessibilityDescription:"iPhone")
+        phoneIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize:52,weight:.light)
+        phoneIcon.contentTintColor = .controlAccentColor
+        setupTitle.font = .systemFont(ofSize:25,weight:.bold); setupTitle.alignment = .center
+        setupText.font = .systemFont(ofSize:13); setupText.alignment = .center
+        setupText.textColor = .secondaryLabelColor; setupText.maximumNumberOfLines = 8
+        connectionLabel.font = .systemFont(ofSize:11,weight:.medium); connectionLabel.alignment = .center
+        connectionLabel.textColor = .secondaryLabelColor
+        mirrorStatus.font = .monospacedSystemFont(ofSize:12,weight:.medium)
+        mirrorStatus.alignment = .center; mirrorStatus.maximumNumberOfLines = 8
+        mirrorStatus.isSelectable = true; mirrorStatus.textColor = .labelColor
+        connectButton.target = self; connectButton.action = #selector(connectPhone)
+        connectButton.bezelStyle = .rounded; connectButton.controlSize = .large
+        connectButton.font = .systemFont(ofSize:15,weight:.semibold)
+        cancelButton.target = self; cancelButton.action = #selector(disconnectPhone)
+        cancelButton.isBordered = false; cancelButton.contentTintColor = .secondaryLabelColor
+        let stack = NSStackView(views:[phoneIcon,setupTitle,setupText,mirrorStatus,connectButton,cancelButton,connectionLabel])
+        stack.orientation = .vertical; stack.alignment = .centerX; stack.spacing = 15
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        setupPanel.addSubview(stack)
+        captureHint.translatesAutoresizingMaskIntoConstraints = false
+        captureHint.font = .systemFont(ofSize:12,weight:.medium); captureHint.alignment = .center
+        captureHint.textColor = .white; captureHint.drawsBackground = true
+        captureHint.backgroundColor = NSColor(calibratedWhite:0.05,alpha:0.82)
+        captureHint.wantsLayer = true; captureHint.layer?.cornerRadius = 9; captureHint.layer?.masksToBounds = true
+        captureHint.isHidden = true
+        for view in [strip,pad,setupPanel,captureHint] { root.addSubview(view) }
+        NSLayoutConstraint.activate([
+            strip.topAnchor.constraint(equalTo:root.topAnchor,constant:3),
+            strip.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:14),
+            strip.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-14),
+            strip.heightAnchor.constraint(equalToConstant:25),
+            close.leadingAnchor.constraint(equalTo:strip.leadingAnchor), close.centerYAnchor.constraint(equalTo:strip.centerYAnchor),
+            close.widthAnchor.constraint(equalToConstant:24),
+            caption.centerXAnchor.constraint(equalTo:strip.centerXAnchor), caption.centerYAnchor.constraint(equalTo:strip.centerYAnchor),
+            phoneMenuButton.trailingAnchor.constraint(equalTo:strip.trailingAnchor), phoneMenuButton.centerYAnchor.constraint(equalTo:strip.centerYAnchor),
+            phoneMenuButton.widthAnchor.constraint(equalToConstant:28),
+            pad.topAnchor.constraint(equalTo:strip.bottomAnchor,constant:2),
+            pad.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:8), pad.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-8),
+            pad.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-8),
+            setupPanel.topAnchor.constraint(equalTo:pad.topAnchor), setupPanel.bottomAnchor.constraint(equalTo:pad.bottomAnchor),
+            setupPanel.leadingAnchor.constraint(equalTo:pad.leadingAnchor), setupPanel.trailingAnchor.constraint(equalTo:pad.trailingAnchor),
+            stack.centerYAnchor.constraint(equalTo:setupPanel.centerYAnchor), stack.leadingAnchor.constraint(equalTo:setupPanel.leadingAnchor,constant:22),
+            stack.trailingAnchor.constraint(equalTo:setupPanel.trailingAnchor,constant:-22),
+            setupText.widthAnchor.constraint(equalTo:stack.widthAnchor),
+            mirrorStatus.widthAnchor.constraint(equalTo:stack.widthAnchor),
+            connectButton.widthAnchor.constraint(equalTo:stack.widthAnchor),
+            captureHint.centerXAnchor.constraint(equalTo:pad.centerXAnchor),
+            captureHint.bottomAnchor.constraint(equalTo:pad.bottomAnchor,constant:-22),
+            captureHint.widthAnchor.constraint(lessThanOrEqualTo:pad.widthAnchor,constant:-18),
+            captureHint.heightAnchor.constraint(equalToConstant:28)
+        ])
         mirror.status = { [weak self] message in
             guard let self = self else { return }
             self.mirrorStatus.stringValue = message
-            self.mirrorButton.title = self.mirror.running ? "Stop Screen Mirroring" : "Start Screen Mirroring"
+            if !self.mirror.running { self.connecting = false }
+            self.refreshPhone()
+            if !self.mirror.layer.isHidden { self.showCaptureHint() }
         }
-        pad.mirror = mirror
-        mirror.attach(to:pad)
-        let stack = NSStackView(views:[title,subtitle,status,buttons,extras,mirrorStatus,pad,instructions])
-        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 12
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:24),
-            stack.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-24),
-            stack.topAnchor.constraint(equalTo:root.topAnchor,constant:24),
-            stack.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-24),
-            pad.widthAnchor.constraint(equalTo:stack.widthAnchor),
-            pad.heightAnchor.constraint(greaterThanOrEqualToConstant:100),
-            status.widthAnchor.constraint(equalTo:stack.widthAnchor),
-            status.heightAnchor.constraint(greaterThanOrEqualToConstant:58),
-            mirrorStatus.widthAnchor.constraint(equalTo:stack.widthAnchor),
-            instructions.widthAnchor.constraint(equalTo:stack.widthAnchor)
-        ])
         hid.status = { [weak self] text in
-            NSLog("iPhoneRemote Bluetooth: %@", text)
+            NSLog("iPhoneRemote Bluetooth: %@",text)
             self?.status.stringValue = text
+            self?.refreshPhone()
         }
+        refreshPhone()
         let menu = NSMenu(); let item = NSMenuItem(); menu.addItem(item)
         let appMenu = NSMenu()
         let settingsItem = NSMenuItem(title:"Settings…",action:#selector(showSettings),keyEquivalent:",")
@@ -764,9 +848,86 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let current: Pad? = (self.immersiveWindow?.contentView as? Pad) ?? self.pad
             return current?.systemKey(event) == true ? nil : event
         }
-        hid.connectionChanged = { [weak self] in self?.refreshMenuBar() }
+        hid.connectionChanged = { [weak self] in self?.refreshMenuBar(); self?.refreshPhone() }
         refreshMenuBar()
         if InputPreferences.autoReconnect && UserDefaults.standard.string(forKey:"pairedCentral") != nil { hid.start(manual:false) }
+    }
+    private func refreshPhone() {
+        guard window != nil else { return }
+        let live = !mirror.layer.isHidden
+        setupPanel.isHidden = live || padOnly
+        connectionLabel.stringValue = (hid.connected ? "Bluetooth connected" : "Bluetooth not connected") + (mirror.running ? "  ·  AirPlay on" : "")
+        if !setupPanel.isHidden {
+            setupTitle.stringValue = connecting ? "Connect your iPhone" : "iPhoneRemote"
+            setupText.stringValue = connecting
+                ? (hid.connected ? "Open Control Center on your iPhone. Tap Screen Mirroring and choose iPhoneRemote." : "Pair your iPhone in Bluetooth settings with AssistiveTouch enabled. Then open Control Center → Screen Mirroring → iPhoneRemote.")
+                : "Your iPhone, right on your Mac."
+            connectButton.title = connecting ? "Connecting…" : "Connect iPhone"
+            connectButton.isEnabled = !connecting
+            cancelButton.isHidden = !connecting
+        } else if live && !hid.connected {
+            showCaptureHint()
+        }
+        if !live && !padOnly { hideCaptureHint(); pad.endCapture(); window.makeFirstResponder(nil) }
+    }
+    private func hideCaptureHint() {
+        hintGeneration += 1; captureHint.isHidden = true
+    }
+    private func showCaptureHint() {
+        guard window != nil, !mirror.layer.isHidden || padOnly, !pad.isControlling else { return }
+        hintGeneration += 1
+        let token = hintGeneration
+        captureHint.stringValue = hid.connected ? "  Click to control  ·  \(InputPreferences.exitName) to release  " : "  Pair Bluetooth to control your iPhone  "
+        captureHint.isHidden = false
+        if hid.connected {
+            DispatchQueue.main.asyncAfter(deadline:.now()+3.5) { [weak self] in
+                guard let self = self, self.hintGeneration == token else { return }
+                self.captureHint.isHidden = true
+            }
+        }
+    }
+    @objc func connectPhone() {
+        guard !connecting else { return }
+        padOnly = false; connecting = true
+        mirrorStatus.stringValue = "Starting connection…"
+        if !hid.connected { hid.start() }
+        if !mirror.running { toggleMirroring() }
+        if !mirror.running { connecting = false }
+        refreshPhone()
+    }
+    @objc func disconnectPhone() {
+        connecting = false; padOnly = false
+        window.makeFirstResponder(nil); pad.endCapture(); hid.release()
+        if mirror.running { mirror.stop() }
+        else { mirrorStatus.stringValue = "" }
+        refreshPhone()
+    }
+    @objc func showPadOnly() {
+        padOnly = true; connecting = false; refreshPhone()
+        if !hid.connected { hid.start() }
+        showCaptureHint()
+    }
+    @objc func closePhone() { window.close() }
+    @objc func toggleFloating() {
+        floating.toggle(); window.level = floating ? .floating : .normal
+    }
+    @objc func showPhoneMenu(_ sender:NSButton) {
+        window.makeFirstResponder(nil); pad.endCapture()
+        let menu = NSMenu()
+        func add(_ title:String,_ action:Selector) {
+            let item = NSMenuItem(title:title,action:action,keyEquivalent:""); item.target = self; menu.addItem(item)
+        }
+        if mirror.running { add("Stop mirroring",#selector(disconnectPhone)) }
+        else { add("Connect iPhone",#selector(connectPhone)) }
+        add("Pair Bluetooth",#selector(startPairing))
+        add("Control without mirroring",#selector(showPadOnly))
+        add("Full screen",#selector(togglePadFullScreen))
+        add(floating ? "Disable always on top" : "Keep above other windows",#selector(toggleFloating))
+        menu.addItem(.separator())
+        let quick = NSMenuItem(title:"Quick Actions",action:nil,keyEquivalent:""); quick.submenu = actionMenu(); menu.addItem(quick)
+        add("Type Clipboard",#selector(typeClipboard)); add("Input Status",#selector(showInputStatus))
+        add("Settings…",#selector(showSettings)); add("Close",#selector(closePhone))
+        menu.popUp(positioning:nil,at:NSPoint(x:0,y:sender.bounds.minY),in:sender)
     }
     @objc func togglePadFullScreen() {
         if immersiveWindow != nil { exitImmersive(); return }
@@ -801,7 +962,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         savedPresentation = nil
         mirror.attach(to:pad)
         full.orderOut(nil); full.close()
-        if restoreMain { window.makeKeyAndOrderFront(nil); window.makeFirstResponder(nil) }
+        if restoreMain { window.makeKeyAndOrderFront(nil); window.makeFirstResponder(nil); refreshPhone() }
     }
     @objc func toggleMirroring() {
         if mirror.running { mirror.stop(); return }
@@ -809,9 +970,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/uxplay")
         guard FileManager.default.isExecutableFile(atPath:executable.path) else {
             mirrorStatus.stringValue = "Screen receiver missing from this build. Please download the complete app ZIP."
-            return
+            connecting = false; refreshPhone(); return
         }
         mirror.start(executable:executable)
+        refreshPhone()
     }
     @objc func showSettings() {
         exitImmersive()
@@ -932,7 +1094,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let item = NSMenuItem(title:title,action:selector,keyEquivalent:""); item.target = self; menu.addItem(item)
         }
         add(hid.connected ? "Connected" : "Show iPhoneRemote",#selector(showMain))
-        add("Open control window",#selector(showMain))
+        add("Open phone window",#selector(showMain))
+        add("Connect iPhone",#selector(connectPhone)); add("Stop mirroring",#selector(disconnectPhone))
         add("Start pairing",#selector(startPairing)); add("Stop Bluetooth",#selector(stopPairing))
         add("Settings…",#selector(showSettings))
         let quick = NSMenuItem(title:"Quick Actions",action:nil,keyEquivalent:""); quick.submenu = actionMenu(); menu.addItem(quick)
@@ -952,7 +1115,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.informativeText = "Will send \(strokes.count) supported characters to the focused field on your iPhone. Unsupported characters skipped: \(skipped). Maximum 2,000 characters. Make sure the destination is correct."
         alert.addButton(withTitle:"Type"); alert.addButton(withTitle:"Cancel")
         if alert.runModal() == .alertFirstButtonReturn {
-            window.makeKeyAndOrderFront(nil); window.makeFirstResponder(pad)
+            window.makeKeyAndOrderFront(nil)
+            if !setupPanel.isHidden { padOnly = true; refreshPhone() }
+            window.makeFirstResponder(pad)
             hid.typeText(strokes)
         }
     }
@@ -964,6 +1129,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func windowWillClose(_ notification:Notification) {
         if let closing = notification.object as? NSWindow, closing === window {
+            connecting = false; padOnly = false
             pad.endCapture(); hid.release(); mirror.stop()
         }
     }
