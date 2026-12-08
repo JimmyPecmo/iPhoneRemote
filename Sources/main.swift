@@ -788,32 +788,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func toggleMirroring() {
         if mirror.running { mirror.stop(); return }
         window.makeFirstResponder(nil); hid.release()
-        let defaults = UserDefaults.standard
-        let candidates = [defaults.string(forKey:"uxplayPath"),
-            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/uxplay").path,
-            "/opt/homebrew/bin/uxplay","/usr/local/bin/uxplay","/opt/local/bin/uxplay"].compactMap { $0 }
-        if let found = candidates.first(where:{ FileManager.default.isExecutableFile(atPath:$0) }) {
-            mirror.start(executable:URL(fileURLWithPath:found))
+        let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/uxplay")
+        guard FileManager.default.isExecutableFile(atPath:executable.path) else {
+            mirrorStatus.stringValue = "Screen receiver missing from this build. Please download the complete app ZIP."
             return
         }
-        let alert = NSAlert()
-        alert.messageText = "AirPlay receiver required"
-        alert.informativeText = "Screen mirroring uses UxPlay 1.73.7 or newer, installed separately on this Mac. No iPhone app is needed. See the repository's MIRRORING.md for setup, or select an existing UxPlay executable."
-        alert.addButton(withTitle:"Setup instructions")
-        alert.addButton(withTitle:"Choose executable…")
-        alert.addButton(withTitle:"Cancel")
-        let response = alert.runModal()
-        if response == .alertFirstButtonReturn {
-            NSWorkspace.shared.open(URL(string:"https://github.com/JimmyPecmo/iPhoneRemote/blob/main/MIRRORING.md")!)
-        } else if response == .alertSecondButtonReturn {
-            let panel = NSOpenPanel()
-            panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
-            panel.message = "Choose the UxPlay command-line executable."
-            if panel.runModal() == .OK, let url = panel.url, FileManager.default.isExecutableFile(atPath:url.path) {
-                defaults.set(url.path,forKey:"uxplayPath")
-                mirror.start(executable:url)
-            }
-        }
+        mirror.start(executable:executable)
     }
     @objc func showSettings() {
         exitImmersive()
