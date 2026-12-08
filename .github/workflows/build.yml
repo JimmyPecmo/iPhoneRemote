@@ -6,20 +6,30 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: iphone-remote-build-${{ github.ref }}
+  group: iphone-remote-cached-build-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   build:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
+      - name: Restore finished AirPlay runtime
+        id: runtime-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            dist/iPhoneRemote.app/Contents/Helpers
+            dist/iPhoneRemote.app/Contents/Resources/AirPlay
+          key: airplay-arm64-macos14-${{ hashFiles('Scripts/bundle_airplay.py', '.github/workflows/build.yml') }}
       - name: Restore compiled ARM dependencies
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
         id: arm-cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/arm-deps
           key: arm-deps-macos14-libplist-2.7.0-openssl-3.5.9-v1
       - name: Build ARM dependencies
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -58,18 +68,20 @@ jobs:
           lipo "$ARM_DEPS_PREFIX/opt/libplist/lib/libplist-2.0.a" -verify_arch arm64
           lipo "$ARM_DEPS_PREFIX/opt/openssl@3/lib/libcrypto.a" -verify_arch arm64
       - name: Cache verified ARM dependencies
-        if: steps.arm-cache.outputs.cache-hit != 'true'
+        if: steps.runtime-cache.outputs.cache-hit != 'true' && steps.arm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/arm-deps
           key: arm-deps-macos14-libplist-2.7.0-openssl-3.5.9-v1
       - name: Restore GStreamer SDK installers
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
         id: gst-cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/gst-packages
           key: gstreamer-universal-1.26.9-pkg-v1
       - name: Download and verify GStreamer SDK
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -83,12 +95,13 @@ jobs:
             shasum -a 256 -c "$pkg.sha256sum"
           done
       - name: Cache verified GStreamer installers
-        if: steps.gst-cache.outputs.cache-hit != 'true'
+        if: steps.runtime-cache.outputs.cache-hit != 'true' && steps.gst-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/gst-packages
           key: gstreamer-universal-1.26.9-pkg-v1
       - name: Install GStreamer SDK and build receiver
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -144,6 +157,27 @@ jobs:
           # Intel cannot execute the ARM helper; bundle_airplay.py checks its
           # architecture, every linked dylib, and the packaged plugins instead.
           file dist/iPhoneRemote.app/Contents/Helpers/uxplay
+      - name: Cache packaged AirPlay runtime
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            dist/iPhoneRemote.app/Contents/Helpers
+            dist/iPhoneRemote.app/Contents/Resources/AirPlay
+          key: airplay-arm64-macos14-${{ hashFiles('Scripts/bundle_airplay.py', '.github/workflows/build.yml') }}
+      - name: Verify cached or freshly built receiver
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=dist/iPhoneRemote.app
+          for helper in uxplay gst-plugin-scanner; do
+            test -x "$APP/Contents/Helpers/$helper"
+            lipo "$APP/Contents/Helpers/$helper" -verify_arch arm64
+            codesign --verify --strict "$APP/Contents/Helpers/$helper"
+          done
+          for plugin in coreelements app videoparsersbad rtp udp libav playback autodetect; do
+            test -f "$APP/Contents/Resources/AirPlay/lib/gstreamer-1.0/libgst$plugin.dylib"
+          done
       - name: Compile and package
         shell: bash
         run: |
@@ -241,3 +275,4 @@ jobs:
           name: iPhoneRemote-AppleSilicon
           path: dist/iPhoneRemote.zip
           if-no-files-found: error
+          compression-level: 0
