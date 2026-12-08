@@ -7,7 +7,7 @@ import CoreFoundation
 
 // The AirPlay protocol is handled by the bundled UxPlay helper.
 // Its local RTP output is decoded in this app; no Mac screen recording needed.
-final class ScreenMirror {
+final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
     let layer = AVSampleBufferDisplayLayer()
     var status: ((String) -> Void)?
     var running: Bool { process != nil }
@@ -18,6 +18,11 @@ final class ScreenMirror {
     private var logOffset: UInt64 = 0
     private var logTail = ""
     private var previousConnections = -1
+    private var discoveryBrowser: NetServiceBrowser?
+    private var discoveryTimer: Timer?
+    private var receiverVisible = false
+    private var receiverName = "iPhoneRemote Display"
+    private var receiverPIN = ""
     private var reader: DispatchSourceRead?
     private var socketFD: Int32 = -1
     private var session = UUID()
@@ -32,7 +37,8 @@ final class ScreenMirror {
     private var needKeyframe = true
     private var announced = false
 
-    init() {
+    override init() {
+        super.init()
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = NSColor.black.cgColor
         layer.isHidden = true
@@ -93,9 +99,10 @@ final class ScreenMirror {
         source.resume()
         // Keep a single receiver identity across restarts. Rotate the access
         // password each time, but not the advertised device ID.
-        let pin = String(Int.random(in:100000...999999))
+        let pin = String(Int.random(in:1000...9999))
+        receiverPIN = pin; receiverVisible = false
         let defaults = UserDefaults.standard
-        let identityKey = "airplayStableDeviceID-v2"
+        let identityKey = "airplayStableDeviceID-v3"
         let mac: String
         if let saved = defaults.string(forKey:identityKey), saved.count == 17 {
             mac = saved
@@ -103,9 +110,21 @@ final class ScreenMirror {
             mac = ([UInt8(2)] + (0..<5).map { _ in UInt8.random(in:0...255) }).map { String(format:"%02x",$0) }.joined(separator:":")
             defaults.set(mac,forKey:identityKey)
         }
+        // Keep the public key stable as well as the device ID; a fresh key
+        // for a known receiver can confuse Apple's cached pairing identity.
+        let keyDirectory = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/iPhoneRemote/AirPlay",isDirectory:true)
+        do {
+            try FileManager.default.createDirectory(at:keyDirectory,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        } catch {
+            clearPreview()
+            status?("Cannot create private AirPlay pairing storage: \(error.localizedDescription)")
+            return
+        }
+        let keyURL = keyDirectory.appendingPathComponent("receiver-v3.pem")
         let p = Process()
         p.executableURL = executable
-        p.arguments = ["-rc","/dev/null","-n","iPhoneRemote","-nh","-m",mac,"-pw",pin,"-d","1","-a","-fps","60","-vsync","no","-vrtp","pt=96 config-interval=1 ! udpsink host=127.0.0.1 port=\(port) sync=false async=false"]
+        p.arguments = ["-rc","/dev/null","-n",receiverName,"-nh","-m",mac,"-pin",pin,"-key",keyURL.path,"-d","1","-a","-fps","60","-vsync","no","-vrtp","pt=96 config-interval=1 ! udpsink host=127.0.0.1 port=\(port) sync=false async=false"]
         var env = ProcessInfo.processInfo.environment
         let contents = executable.deletingLastPathComponent().deletingLastPathComponent()
         let runtime = contents.appendingPathComponent("Resources/AirPlay")
@@ -175,7 +194,8 @@ final class ScreenMirror {
         do {
             try p.run()
             process = p
-            status?("On iPhone: Screen Mirroring → iPhoneRemote. Password: \(pin)")
+            status?("Starting AirPlay discovery…")
+            startDiscoveryCheck(id)
             let timer = Timer(timeInterval:0.5,repeats:true) { [weak self] _ in
                 guard let self = self, self.session == id, !self.stopping else { return }
                 self.pollDisconnect(logURL)
@@ -188,6 +208,33 @@ final class ScreenMirror {
             stop(notify:false)
             status?("Unable to start screen mirroring: \(error.localizedDescription)")
         }
+    }
+
+    // Verify discovery independently of Process.run(): a running helper
+    // alone does not establish that its Bonjour record is visible.
+    private func startDiscoveryCheck(_ id:UUID) {
+        let browser = NetServiceBrowser()
+        discoveryBrowser = browser
+        browser.delegate = self
+        browser.searchForServices(ofType:"_airplay._tcp.",inDomain:"local.")
+        let timer = Timer(timeInterval:12,repeats:false) { [weak self] _ in
+            guard let self = self, self.session == id, self.running, !self.stopping, !self.receiverVisible, !self.announced else { return }
+            self.status?("AirPlay is running, but Bonjour discovery is not confirmed. Check Local Network permission and Wi-Fi. Receiver: \(self.receiverName) · PIN: \(self.receiverPIN)")
+        }
+        discoveryTimer = timer
+        RunLoop.main.add(timer,forMode:.common)
+    }
+
+    func netServiceBrowser(_ browser:NetServiceBrowser,didFind service:NetService,moreComing:Bool) {
+        guard browser === discoveryBrowser, running, !stopping, service.name == receiverName else { return }
+        receiverVisible = true
+        discoveryTimer?.invalidate(); discoveryTimer = nil
+        if !announced { status?("AirPlay ready. Select \(receiverName) in Screen Mirroring. PIN: \(receiverPIN)") }
+    }
+
+    func netServiceBrowser(_ browser:NetServiceBrowser,didNotSearch errorDict:[String:NSNumber]) {
+        guard browser === discoveryBrowser, running, !stopping, !announced else { return }
+        status?("Bonjour discovery check failed (\(errorDict["NSNetServicesErrorCode"]?.intValue ?? 0)). Check Local Network permission. Receiver: \(receiverName) · PIN: \(receiverPIN)")
     }
 
     // Debug connection-count messages are emitted by the pinned UxPlay
@@ -217,6 +264,9 @@ final class ScreenMirror {
     }
 
     private func clearPreview() {
+        discoveryTimer?.invalidate(); discoveryTimer = nil
+        discoveryBrowser?.stop(); discoveryBrowser?.delegate = nil; discoveryBrowser = nil
+        receiverVisible = false; receiverPIN = ""
         disconnectTimer?.invalidate(); disconnectTimer = nil
         reader?.cancel(); reader = nil; socketFD = -1
         units.removeAll(); fragment = nil; timestamp = nil; sequence = nil; damaged = false
