@@ -13,7 +13,13 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
-      - name: Build bundled AirPlay receiver
+      - name: Restore compiled ARM dependencies
+        id: arm-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/arm-deps
+          key: arm-deps-macos14-libplist-2.7.0-openssl-3.5.9-v1
+      - name: Build ARM dependencies
         shell: bash
         run: |
           set -euo pipefail
@@ -25,6 +31,7 @@ jobs:
           export MACOSX_DEPLOYMENT_TARGET=14.0
           # Build both static libraries for arm64; no foreign Homebrew bottles.
           git clone --depth 1 --branch 2.7.0 https://github.com/libimobiledevice/libplist.git "$RUNNER_TEMP/libplist"
+          if [ ! -f "$ARM_DEPS_PREFIX/opt/libplist/lib/libplist-2.0.a" ]; then
           (
             cd "$RUNNER_TEMP/libplist"
             CC=clang CXX=clang++ CFLAGS="-arch arm64 -O2" CXXFLAGS="-arch arm64 -O2" LDFLAGS="-arch arm64" \
@@ -32,21 +39,36 @@ jobs:
             make -j 3
             make install
           )
+          fi
           git clone --depth 1 --branch openssl-3.5.9 https://github.com/openssl/openssl.git "$RUNNER_TEMP/openssl"
+          if [ ! -f "$ARM_DEPS_PREFIX/opt/openssl@3/lib/libcrypto.a" ]; then
           (
             cd "$RUNNER_TEMP/openssl"
             ./Configure darwin64-arm64-cc no-shared no-tests no-module --prefix="$ARM_DEPS_PREFIX/opt/openssl@3" --openssldir="$ARM_DEPS_PREFIX/opt/openssl@3/ssl" --libdir=lib
             make -j 3 build_libs
             make install_dev
           )
+          fi
           for formula in libplist openssl@3; do
             for pc in "$ARM_DEPS_PREFIX/opt/$formula"/lib/pkgconfig/*.pc; do
               test -f "$pc" || continue
               cp "$pc" "$ARM_DEPS_PREFIX/lib/pkgconfig/"
             done
           done
-          lipo -verify_arch arm64 "$ARM_DEPS_PREFIX/opt/libplist/lib/libplist-2.0.a"
-          lipo -verify_arch arm64 "$ARM_DEPS_PREFIX/opt/openssl@3/lib/libcrypto.a"
+          lipo "$ARM_DEPS_PREFIX/opt/libplist/lib/libplist-2.0.a" -verify_arch arm64
+          lipo "$ARM_DEPS_PREFIX/opt/openssl@3/lib/libcrypto.a" -verify_arch arm64
+      - name: Cache verified ARM dependencies
+        if: steps.arm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/arm-deps
+          key: arm-deps-macos14-libplist-2.7.0-openssl-3.5.9-v1
+      - name: Install GStreamer universal SDK and build receiver
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ARM_DEPS_PREFIX="$RUNNER_TEMP/arm-deps"
+          export MACOSX_DEPLOYMENT_TARGET=14.0
           export GST_FRAMEWORK=/Library/Frameworks/GStreamer.framework
           GST_VERSION=1.26.9
           base="https://gstreamer.freedesktop.org/data/pkg/macos/$GST_VERSION"
@@ -58,7 +80,8 @@ jobs:
             sudo installer -pkg "$pkg" -target /
           done
           cd "$GITHUB_WORKSPACE"
-          export PKG_CONFIG_LIBDIR="$ARM_DEPS_PREFIX/lib/pkgconfig:$GST_FRAMEWORK/Libraries/pkgconfig:$GST_FRAMEWORK/Versions/Current/lib/pkgconfig"
+          export PKG_CONFIG_LIBDIR="$ARM_DEPS_PREFIX/opt/libplist/lib/pkgconfig:$ARM_DEPS_PREFIX/opt/openssl@3/lib/pkgconfig:$GST_FRAMEWORK/Libraries/pkgconfig:$GST_FRAMEWORK/Versions/Current/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
           pkg-config --modversion libplist-2.0 openssl gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-sdp-1.0
           export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
           git clone --depth 1 --branch v1.73.7 https://github.com/FDH2/UxPlay.git "$RUNNER_TEMP/UxPlay"
