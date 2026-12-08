@@ -105,15 +105,49 @@ final class ScreenMirror {
         env.removeValue(forKey:"DYLD_LIBRARY_PATH")
         env.removeValue(forKey:"DYLD_FALLBACK_LIBRARY_PATH")
         p.environment = env
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
+        // Capture diagnostic output without blocking on an undrained pipe.
+        let logURL = FileManager.default.temporaryDirectory.appendingPathComponent("iPhoneRemote-airplay-\(id.uuidString).log")
+        guard FileManager.default.createFile(atPath:logURL.path,contents:nil,attributes:[.posixPermissions:0o600]),
+              let log = try? FileHandle(forWritingTo:logURL) else {
+            stop(notify:false)
+            status?("Could not create local receiver diagnostic log.")
+            return
+        }
+        p.standardOutput = log
+        p.standardError = log
         p.terminationHandler = { [weak self] proc in
             let code = proc.terminationStatus
+            try? log.close()
+            var output = ""
+            if let read = try? FileHandle(forReadingFrom:logURL) {
+                let size = (try? read.seekToEnd()) ?? 0
+                try? read.seek(toOffset:size > 16384 ? size-16384 : 0)
+                if let data = try? read.readToEnd() {
+                    output = String(decoding:data,as:UTF8.self)
+                }
+                try? read.close()
+            }
+            try? FileManager.default.removeItem(at:logURL)
             try? FileManager.default.removeItem(at:registry)
+            let lines = output.replacingOccurrences(of:pin,with:"[PIN]").components(separatedBy:.newlines)
+            let errors = lines.filter { line in
+                let lower = line.lowercased()
+                return lower.contains("error") || lower.contains("not found") || lower.contains("failed") || lower.contains("invalid") || lower.contains("missing") || lower.contains("denied") || lower.contains("cannot")
+            }
+            let details = (errors.isEmpty ? lines.filter{ !$0.trimmingCharacters(in:.whitespaces).isEmpty } : errors).suffix(6).joined(separator:"\n")
             DispatchQueue.main.async {
                 guard let self = self, self.session == id else { return }
                 self.stop(notify:false)
-                self.status?("AirPlay receiver exited (\(code)). The bundled receiver could not start.")
+                self.status?("AirPlay receiver exited (\(code)). " + (details.isEmpty ? "No diagnostic output." : String(details.prefix(1000))))
+                let alert = NSAlert()
+                alert.messageText = "Screen mirroring could not start"
+                alert.informativeText = "Receiver exit code: \(code)\n\n" + (details.isEmpty ? "No diagnostic output was produced." : String(details.prefix(3000)))
+                alert.addButton(withTitle:"OK")
+                alert.addButton(withTitle:"Copy Error")
+                if alert.runModal() == .alertSecondButtonReturn {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString("AirPlay exit \(code):\n" + details,forType:.string)
+                }
             }
         }
         do {
@@ -121,6 +155,8 @@ final class ScreenMirror {
             process = p
             status?("On iPhone: Control Center → Screen Mirroring → iPhoneRemote Screen. PIN: \(pin)")
         } catch {
+            try? log.close()
+            try? FileManager.default.removeItem(at:logURL)
             stop(notify:false)
             status?("Unable to start screen mirroring: \(error.localizedDescription)")
         }
