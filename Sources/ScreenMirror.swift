@@ -5,7 +5,7 @@ import Darwin
 import QuartzCore
 import CoreFoundation
 
-// The AirPlay protocol is handled by a separately installed UxPlay >=1.73.7.
+// The AirPlay protocol is handled by the bundled UxPlay helper.
 // Its local RTP output is decoded in this app; no Mac screen recording needed.
 final class ScreenMirror {
     let layer = AVSampleBufferDisplayLayer()
@@ -88,18 +88,32 @@ final class ScreenMirror {
         let randomMAC = ([UInt8(2)] + (0..<5).map { _ in UInt8.random(in:0...255) }).map { String(format:"%02x",$0) }.joined(separator:":")
         let p = Process()
         p.executableURL = executable
-        p.arguments = ["-rc","/dev/null","-n","iPhoneRemote Screen","-nh","-m",randomMAC,"-pin",pin,"-a","-fps","60","-vsync","no","-vrtp","config-interval=1 ! udpsink host=127.0.0.1 port=\(port) sync=false async=false"]
+        p.arguments = ["-rc","/dev/null","-n","iPhoneRemote Screen","-nh","-m",randomMAC,"-pin",pin,"-a","-fps","60","-vsync","no","-vrtp","pt=96 config-interval=1 ! udpsink host=127.0.0.1 port=\(port) sync=false async=false"]
         var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/usr/bin:/bin"
+        let contents = executable.deletingLastPathComponent().deletingLastPathComponent()
+        let runtime = contents.appendingPathComponent("Resources/AirPlay")
+        let plugins = runtime.appendingPathComponent("lib/gstreamer-1.0").path
+        let registry = FileManager.default.temporaryDirectory.appendingPathComponent("iPhoneRemote-gst-registry-\(id.uuidString).bin")
+        env["PATH"] = "/usr/bin:/bin"
+        env["GST_PLUGIN_SYSTEM_PATH_1_0"] = plugins
+        env["GST_PLUGIN_PATH_1_0"] = ""
+        env["GST_PLUGIN_SYSTEM_PATH"] = plugins
+        env["GST_PLUGIN_PATH"] = ""
+        env["GST_PLUGIN_SCANNER"] = contents.appendingPathComponent("Helpers/gst-plugin-scanner").path
+        env["GST_PLUGIN_SCANNER_1_0"] = env["GST_PLUGIN_SCANNER"]
+        env["GST_REGISTRY_1_0"] = registry.path
+        env.removeValue(forKey:"DYLD_LIBRARY_PATH")
+        env.removeValue(forKey:"DYLD_FALLBACK_LIBRARY_PATH")
         p.environment = env
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
         p.terminationHandler = { [weak self] proc in
             let code = proc.terminationStatus
+            try? FileManager.default.removeItem(at:registry)
             DispatchQueue.main.async {
                 guard let self = self, self.session == id else { return }
                 self.stop(notify:false)
-                self.status?("AirPlay receiver exited (\(code)). Check UxPlay installation and version.")
+                self.status?("AirPlay receiver exited (\(code)). The bundled receiver could not start.")
             }
         }
         do {
@@ -108,7 +122,7 @@ final class ScreenMirror {
             status?("On iPhone: Control Center → Screen Mirroring → iPhoneRemote Screen. PIN: \(pin)")
         } catch {
             stop(notify:false)
-            status?("Unable to launch UxPlay: \(error.localizedDescription)")
+            status?("Unable to start screen mirroring: \(error.localizedDescription)")
         }
     }
 
