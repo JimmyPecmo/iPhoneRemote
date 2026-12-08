@@ -863,7 +863,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !setupPanel.isHidden {
             setupTitle.stringValue = connecting ? "Connect your iPhone" : "iPhoneRemote"
             setupText.stringValue = connecting
-                ? (hid.connected ? "Open Control Center on your iPhone. Tap Screen Mirroring and choose iPhoneRemote." : "Pair your iPhone in Bluetooth settings with AssistiveTouch enabled. Then open Control Center → Screen Mirroring → iPhoneRemote.")
+                ? (hid.connected ? "Open Control Center on your iPhone. Tap Screen Mirroring and choose iPhoneRemote Display." : "Pair your iPhone in Bluetooth settings with AssistiveTouch enabled. Then open Control Center → Screen Mirroring → iPhoneRemote Display.")
                 : "Your iPhone, right on your Mac."
             connectButton.title = connecting ? "Connecting…" : "Connect iPhone"
             connectButton.isEnabled = !connecting
