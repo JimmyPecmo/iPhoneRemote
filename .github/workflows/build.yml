@@ -7,9 +7,30 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Build bundled AirPlay receiver
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install cmake pkg-config gstreamer libplist openssl@3
+          git clone --depth 1 --branch v1.73.7 https://github.com/FDH2/UxPlay.git "$RUNNER_TEMP/UxPlay"
+          cmake -S "$RUNNER_TEMP/UxPlay" -B "$RUNNER_TEMP/uxplay-build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXE_LINKER_FLAGS="-Wl,-headerpad_max_install_names"
+          cmake --build "$RUNNER_TEMP/uxplay-build" --parallel 3
+          mkdir -p dist
+          python3 Scripts/bundle_airplay.py "$RUNNER_TEMP/uxplay-build/uxplay" dist/iPhoneRemote.app
+          git -C "$RUNNER_TEMP/UxPlay" archive --format=tar.gz --prefix=UxPlay-1.73.7/ HEAD > dist/iPhoneRemote.app/Contents/Resources/AirPlay/Notices/UxPlay-1.73.7-source.tar.gz
+          APP="$PWD/dist/iPhoneRemote.app"
+          export GST_PLUGIN_SYSTEM_PATH_1_0="$APP/Contents/Resources/AirPlay/lib/gstreamer-1.0"
+          export GST_PLUGIN_PATH_1_0=""
+          export GST_PLUGIN_SCANNER="$APP/Contents/Helpers/gst-plugin-scanner"
+          export GST_REGISTRY_1_0="$RUNNER_TEMP/bundled-gst-registry.bin"
+          "$APP/Contents/Helpers/uxplay" -v
+          # Check that all required RTP elements can be discovered from the bundled plugin directory.
+          for element in h264parse rtph264pay udpsink appsrc queue; do
+            gst-inspect-1.0 "$element" >/dev/null
+          done
       - name: Compile and package
         shell: bash
         run: |
@@ -87,9 +108,9 @@ jobs:
           <key>CFBundleIdentifier</key><string>com.jimmypecmo.iPhoneRemote</string>
           <key>CFBundleName</key><string>iPhoneRemote</string>
           <key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleShortVersionString</key><string>0.3.0</string>
+          <key>CFBundleShortVersionString</key><string>0.3.1</string>
           <key>CFBundleIconFile</key><string>AppIcon</string>
-          <key>CFBundleVersion</key><string>3</string>
+          <key>CFBundleVersion</key><string>4</string>
           <key>LSMinimumSystemVersion</key><string>14.0</string>
           <key>NSBluetoothAlwaysUsageDescription</key><string>Advertise a Bluetooth keyboard and mouse to your paired iPhone.</string>
           <key>NSLocalNetworkUsageDescription</key><string>Receive your iPhone screen over your local Wi-Fi network when you start mirroring.</string>
@@ -99,7 +120,7 @@ jobs:
           PLIST
           plutil -lint "$APP/Contents/Info.plist"
           codesign --force --sign - "$APP"
-          codesign --verify --strict "$APP"
+          codesign --verify --deep --strict "$APP"
           file "$APP/Contents/MacOS/iPhoneRemote"
           ditto -c -k --keepParent "$APP" dist/iPhoneRemote.zip
       - uses: actions/upload-artifact@v4
