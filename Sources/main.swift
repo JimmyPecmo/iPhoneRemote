@@ -970,7 +970,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication) -> Bool { !InputPreferences.menuBar }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows:Bool) -> Bool { showMain(); return true }
     func applicationWillTerminate(_ notification:Notification) {
-        pad.endCapture(); exitImmersive(restoreMain:false); mirror.stop(notify:false); hid.stop()
+        pad.endCapture(); exitImmersive(restoreMain:false); mirror.shutdown(); hid.stop()
         if let monitor = eventMonitor { NSEvent.removeMonitor(monitor) }
     }
 }
