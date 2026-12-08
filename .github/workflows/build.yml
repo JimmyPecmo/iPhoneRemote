@@ -19,21 +19,34 @@ jobs:
           set -euo pipefail
           export HOMEBREW_NO_AUTO_UPDATE=1
           # All CI tools execute on Intel. Only the deliverable is arm64.
-          brew install cmake pkg-config
+          brew install cmake pkg-config autoconf automake libtool
           export ARM_DEPS_PREFIX="$RUNNER_TEMP/arm-deps"
-          mkdir -p "$ARM_DEPS_PREFIX/Cellar" "$ARM_DEPS_PREFIX/opt" "$ARM_DEPS_PREFIX/lib/pkgconfig"
+          mkdir -p "$ARM_DEPS_PREFIX/opt" "$ARM_DEPS_PREFIX/lib/pkgconfig"
+          export MACOSX_DEPLOYMENT_TARGET=14.0
+          # Build both static libraries for arm64; no foreign Homebrew bottles.
+          git clone --depth 1 --branch 2.7.0 https://github.com/libimobiledevice/libplist.git "$RUNNER_TEMP/libplist"
+          (
+            cd "$RUNNER_TEMP/libplist"
+            CC=clang CXX=clang++ CFLAGS="-arch arm64 -O2" CXXFLAGS="-arch arm64 -O2" LDFLAGS="-arch arm64" \
+              ./autogen.sh --host=aarch64-apple-darwin --build=x86_64-apple-darwin --prefix="$ARM_DEPS_PREFIX/opt/libplist" --enable-static --disable-shared --without-cython --without-tools --without-tests
+            make -j 3
+            make install
+          )
+          git clone --depth 1 --branch openssl-3.5.9 https://github.com/openssl/openssl.git "$RUNNER_TEMP/openssl"
+          (
+            cd "$RUNNER_TEMP/openssl"
+            ./Configure darwin64-arm64-cc no-shared no-tests no-module --prefix="$ARM_DEPS_PREFIX/opt/openssl@3" --openssldir="$ARM_DEPS_PREFIX/opt/openssl@3/ssl" --libdir=lib
+            make -j 3 build_libs
+            make install_dev
+          )
           for formula in libplist openssl@3; do
-            brew fetch --bottle-tag=arm64_sequoia "$formula"
-            bottle="$(brew --cache --bottle-tag=arm64_sequoia "$formula")"
-            tar -xf "$bottle" -C "$ARM_DEPS_PREFIX/Cellar"
-            keg="$(find "$ARM_DEPS_PREFIX/Cellar/$formula" -mindepth 1 -maxdepth 1 -type d | head -1)"
-            test -n "$keg"
-            ln -s "$keg" "$ARM_DEPS_PREFIX/opt/$formula"
-            for pc in "$keg"/lib/pkgconfig/*.pc; do
+            for pc in "$ARM_DEPS_PREFIX/opt/$formula"/lib/pkgconfig/*.pc; do
               test -f "$pc" || continue
-              sed -E "s|^prefix=.*|prefix=$keg|" "$pc" > "$ARM_DEPS_PREFIX/lib/pkgconfig/$(basename "$pc")"
+              cp "$pc" "$ARM_DEPS_PREFIX/lib/pkgconfig/"
             done
           done
+          lipo -verify_arch arm64 "$ARM_DEPS_PREFIX/opt/libplist/lib/libplist-2.0.a"
+          lipo -verify_arch arm64 "$ARM_DEPS_PREFIX/opt/openssl@3/lib/libcrypto.a"
           export GST_FRAMEWORK=/Library/Frameworks/GStreamer.framework
           GST_VERSION=1.26.9
           base="https://gstreamer.freedesktop.org/data/pkg/macos/$GST_VERSION"
@@ -45,7 +58,8 @@ jobs:
             sudo installer -pkg "$pkg" -target /
           done
           cd "$GITHUB_WORKSPACE"
-          export PKG_CONFIG_LIBDIR="$ARM_DEPS_PREFIX/lib/pkgconfig:$GST_FRAMEWORK/Libraries/pkgconfig"
+          export PKG_CONFIG_LIBDIR="$ARM_DEPS_PREFIX/lib/pkgconfig:$GST_FRAMEWORK/Libraries/pkgconfig:$GST_FRAMEWORK/Versions/Current/lib/pkgconfig"
+          pkg-config --modversion libplist-2.0 openssl gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-sdp-1.0
           export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
           git clone --depth 1 --branch v1.73.7 https://github.com/FDH2/UxPlay.git "$RUNNER_TEMP/UxPlay"
           # Upstream CMake normally chooses libraries for the running CPU.
@@ -71,6 +85,8 @@ jobs:
           python3 Scripts/bundle_airplay.py "$RUNNER_TEMP/uxplay-build/uxplay" dist/iPhoneRemote.app
           git -C "$RUNNER_TEMP/UxPlay" archive --format=tar.gz --prefix=UxPlay-1.73.7/ HEAD > dist/iPhoneRemote.app/Contents/Resources/AirPlay/Notices/UxPlay-1.73.7-source.tar.gz
           git -C "$RUNNER_TEMP/UxPlay" diff > dist/iPhoneRemote.app/Contents/Resources/AirPlay/Notices/UxPlay-cross-build.patch
+          git -C "$RUNNER_TEMP/libplist" archive --format=tar.gz --prefix=libplist-2.7.0/ HEAD > dist/iPhoneRemote.app/Contents/Resources/AirPlay/Notices/libplist-2.7.0-source.tar.gz
+          git -C "$RUNNER_TEMP/openssl" archive --format=tar.gz --prefix=openssl-3.5.9/ HEAD > dist/iPhoneRemote.app/Contents/Resources/AirPlay/Notices/openssl-3.5.9-source.tar.gz
           # Intel cannot execute the ARM helper; bundle_airplay.py checks its
           # architecture, every linked dylib, and the packaged plugins instead.
           file dist/iPhoneRemote.app/Contents/Helpers/uxplay
