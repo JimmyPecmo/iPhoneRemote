@@ -2,6 +2,8 @@ import AppKit
 import AVFoundation
 import CoreMedia
 import Darwin
+import QuartzCore
+import CoreFoundation
 
 // The AirPlay protocol is handled by a separately installed UxPlay >=1.73.7.
 // Its local RTP output is decoded in this app; no Mac screen recording needed.
@@ -83,9 +85,10 @@ final class ScreenMirror {
         reader = source
         source.resume()
         let pin = String(Int.random(in:1000...9999))
+        let randomMAC = ([UInt8(2)] + (0..<5).map { _ in UInt8.random(in:0...255) }).map { String(format:"%02x",$0) }.joined(separator:":")
         let p = Process()
         p.executableURL = executable
-        p.arguments = ["-rc","/dev/null","-n","iPhoneRemote Screen","-nh","-m","-pin",pin,"-a","-fps","60","-vsync","no","-vrtp","config-interval=1 ! udpsink host=127.0.0.1 port=\(port) sync=false async=false"]
+        p.arguments = ["-rc","/dev/null","-n","iPhoneRemote Screen","-nh","-m",randomMAC,"-pin",pin,"-a","-fps","60","-vsync","no","-vrtp","config-interval=1 ! udpsink host=127.0.0.1 port=\(port) sync=false async=false"]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/usr/bin:/bin"
         p.environment = env
@@ -210,9 +213,9 @@ final class ScreenMirror {
         var timing = CMSampleTimingInfo(duration:.invalid,presentationTimeStamp:.zero,decodeTimeStamp:.invalid)
         var size = picture.count
         guard CMSampleBufferCreateReady(allocator:kCFAllocatorDefault,dataBuffer:block,formatDescription:format,sampleCount:1,sampleTimingEntryCount:1,sampleTimingArray:&timing,sampleSizeEntryCount:1,sampleSizeArray:&size,sampleBufferOut:&sample) == noErr, let sample = sample else { return }
-        if let array = CMSampleBufferGetSampleAttachmentsArray(sample,createIfNecessary:true), CFArrayGetCount(array) > 0 {
-            let dictionary = unsafeBitCast(CFArrayGetValueAtIndex(array,0),to:CFMutableDictionary.self)
-            CFDictionarySetValue(dictionary,Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        if let array = CMSampleBufferGetSampleAttachmentsArray(sample,createIfNecessary:true), CFArrayGetCount(array) > 0, let raw = CFArrayGetValueAtIndex(array,0), let yes = kCFBooleanTrue {
+            let dictionary = unsafeBitCast(raw,to:CFMutableDictionary.self)
+            CFDictionarySetValue(dictionary,Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),Unmanaged.passUnretained(yes).toOpaque())
         }
         if !layer.isReadyForMoreMediaData { layer.flush(); needKeyframe = true; if !keyframe { return } }
         layer.enqueue(sample); needKeyframe = false; layer.isHidden = false
