@@ -23,8 +23,8 @@ jobs:
           export ARM_DEPS_PREFIX="$RUNNER_TEMP/arm-deps"
           mkdir -p "$ARM_DEPS_PREFIX/Cellar" "$ARM_DEPS_PREFIX/opt" "$ARM_DEPS_PREFIX/lib/pkgconfig"
           for formula in libplist openssl@3; do
-            brew fetch --force-bottle --bottle-tag=arm64_sequoia "$formula"
-            bottle="$(brew --cache --force-bottle --bottle-tag=arm64_sequoia "$formula")"
+            brew fetch --bottle-tag=arm64_sequoia "$formula"
+            bottle="$(brew --cache --bottle-tag=arm64_sequoia "$formula")"
             tar -xf "$bottle" -C "$ARM_DEPS_PREFIX/Cellar"
             keg="$(find "$ARM_DEPS_PREFIX/Cellar/$formula" -mindepth 1 -maxdepth 1 -type d | head -1)"
             test -n "$keg"
