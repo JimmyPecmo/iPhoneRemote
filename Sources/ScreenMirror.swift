@@ -5,6 +5,30 @@ import Darwin
 import QuartzCore
 import CoreFoundation
 
+enum MirrorQuality: Int, CaseIterable {
+    case balanced, responsive, sharp, highRefresh
+    var title: String {
+        switch self {
+        case .balanced: return "Balanced (1080p / 60 FPS)"
+        case .responsive: return "Low latency (720p / 60 FPS)"
+        case .sharp: return "High quality (1440p / 60 FPS)"
+        case .highRefresh: return "High refresh (1080p / 120 FPS, experimental)"
+        }
+    }
+    var resolution: String {
+        switch self {
+        case .balanced: return "1920x1080@60"
+        case .responsive: return "1280x720@60"
+        case .sharp: return "2560x1440@60"
+        case .highRefresh: return "1920x1080@120"
+        }
+    }
+    var fps: String { self == .highRefresh ? "120" : "60" }
+    static var selected: MirrorQuality {
+        MirrorQuality(rawValue:UserDefaults.standard.integer(forKey:"mirrorQuality")) ?? .balanced
+    }
+}
+
 // The AirPlay protocol is handled by the bundled UxPlay helper.
 // Its local RTP output is decoded in this app; no Mac screen recording needed.
 final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
@@ -12,6 +36,16 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
     var status: ((String) -> Void)?
     var videoSizeChanged: ((CGSize?) -> Void)?
     private(set) var videoSize: CGSize?
+    private var activeQuality = MirrorQuality.balanced
+    private var frameCount = 0
+    private var packetGaps = 0
+    private var displayBackpressure = 0
+    private var sampleStart: TimeInterval = 0
+    private var sampleFPS: Double = 0
+    var performanceSummary: String {
+        guard let size = videoSize else { return "No active video stream." }
+        return "\(activeQuality.title)\nIncoming picture: \(Int(size.width)) × \(Int(size.height))\nFrames submitted to display: \(String(format:"%.1f",sampleFPS)) per second (recent interval)\nLocal RTP sequence gaps: \(packetGaps)\nDisplay queue stalls: \(displayBackpressure)\nActual screen refresh and end-to-end latency are not measured."
+    }
     var running: Bool { process != nil }
     private var process: Process?
     private var stopping = false
@@ -64,6 +98,9 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
     func start(executable: URL, usePassword: Bool = true) {
         guard process == nil else { status?("Previous receiver is stopping. Please try again after it closes."); return }
         stopping = false; logOffset = 0; logTail = ""; previousConnections = -1
+        activeQuality = .selected
+        frameCount = 0; packetGaps = 0; displayBackpressure = 0; sampleFPS = 0
+        sampleStart = 0
         let id = UUID()
         session = id
         let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
@@ -88,14 +125,17 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
         let port = UInt16(bigEndian:address.sin_port)
         socketFD = fd
         let source = DispatchSource.makeReadSource(fileDescriptor:fd,queue:.main)
+        // Reuse the receive buffer and avoid copying each complete UDP packet.
+        var bytes = [UInt8](repeating:0,count:65536)
         source.setEventHandler { [weak self] in
-            guard let self = self, self.session == id else { return }
-            // Bound each batch to avoid starving AppKit input.
-            var bytes = [UInt8](repeating:0,count:65536)
-            for _ in 0..<96 {
+            guard let self = self, self.session == id, !self.stopping else { return }
+            // Bound each batch by wall time as well as packet count to protect HID input.
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.003
+            for _ in 0..<128 {
                 let n = bytes.withUnsafeMutableBytes { Darwin.recv(fd,$0.baseAddress,$0.count,0) }
                 if n <= 0 { break }
-                self.packet(Array(bytes.prefix(n)))
+                self.packet(bytes,count:n)
+                if ProcessInfo.processInfo.systemUptime >= deadline { break }
             }
         }
         source.setCancelHandler { Darwin.close(fd) }
@@ -135,7 +175,7 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
         let authentication = usePassword
             ? ["-pw",accessPassword]
             : ["-pin","-key",keyURL.path,"-reg",registerURL.path]
-        p.arguments = ["-rc","/dev/null","-n",receiverName,"-nh","-m",mac] + authentication + ["-d","1","-a","-fps","60","-vsync","no","-vrtp","pt=96 config-interval=1 ! udpsink host=127.0.0.1 port=\(port) sync=false async=false"]
+        p.arguments = ["-rc","/dev/null","-n",receiverName,"-nh","-m",mac] + authentication + ["-d","1","-a","-s",activeQuality.resolution,"-fps",activeQuality.fps,"-vsync","no","-vrtp","pt=96 mtu=4096 config-interval=1 ! udpsink host=127.0.0.1 port=\(port) sync=false async=false"]
         var env = ProcessInfo.processInfo.environment
         let contents = executable.deletingLastPathComponent().deletingLastPathComponent()
         let runtime = contents.appendingPathComponent("Resources/AirPlay")
@@ -347,16 +387,16 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
         }
     }
 
-    private func packet(_ b:[UInt8]) {
-        guard !stopping, b.count >= 12, b[0] >> 6 == 2, b[1] & 0x7F == 96 else { return }
+    private func packet(_ b:[UInt8],count:Int) {
+        guard !stopping, count >= 12, count <= b.count, b[0] >> 6 == 2, b[1] & 0x7F == 96 else { return }
         var offset = 12 + Int(b[0] & 0x0F)*4
-        guard offset <= b.count else { return }
+        guard offset <= count else { return }
         if b[0] & 0x10 != 0 {
-            guard offset+4 <= b.count else { return }
+            guard offset+4 <= count else { return }
             offset += 4 + (Int(b[offset+2])<<8 | Int(b[offset+3]))*4
         }
-        let end = b.count - (b[0] & 0x20 != 0 ? Int(b.last ?? 0) : 0)
-        guard offset < end, end <= b.count else { return }
+        let end = count - (b[0] & 0x20 != 0 ? Int(b[count-1]) : 0)
+        guard offset < end, end <= count else { return }
         let seq = UInt16(b[2])<<8 | UInt16(b[3])
         let ts = UInt32(b[4])<<24 | UInt32(b[5])<<16 | UInt32(b[6])<<8 | UInt32(b[7])
         if let old = timestamp, old != ts {
@@ -365,6 +405,7 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
         }
         timestamp = ts
         if let previous = sequence, seq != previous &+ 1 {
+            packetGaps += 1
             units.removeAll(); fragment = nil; damaged = true; needKeyframe = true
         }
         sequence = seq
@@ -441,8 +482,15 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
             let dictionary = unsafeBitCast(raw,to:CFMutableDictionary.self)
             CFDictionarySetValue(dictionary,Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),Unmanaged.passUnretained(yes).toOpaque())
         }
-        if !layer.isReadyForMoreMediaData { layer.flush(); needKeyframe = true; if !keyframe { return } }
+        if !layer.isReadyForMoreMediaData { displayBackpressure += 1; layer.flush(); needKeyframe = true; if !keyframe { return } }
         layer.enqueue(sample); needKeyframe = false; layer.isHidden = false
+        let now = ProcessInfo.processInfo.systemUptime
+        if sampleStart == 0 { sampleStart = now; frameCount = 0 }
+        frameCount += 1
+        if now-sampleStart >= 1 {
+            sampleFPS = Double(frameCount)/max(0.001,now-sampleStart)
+            sampleStart = now; frameCount = 0
+        }
         // Use the decoded display dimensions, including clean aperture and pixel aspect.
         let dimensions = CMVideoFormatDescriptionGetPresentationDimensions(format,usePixelAspectRatio:true,useCleanAperture:true)
         if dimensions.width.isFinite && dimensions.height.isFinite && dimensions.width > 0 && dimensions.height > 0 && dimensions != videoSize {
