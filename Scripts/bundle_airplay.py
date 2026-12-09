@@ -16,15 +16,15 @@ bin_dir = app / "Contents" / "Helpers"
 for d in (plugins, bin_dir):
     d.mkdir(parents=True, exist_ok=True)
 
-# Deliberately select plugins for video-only RTP; no external video window.
+# Select plugins for video RTP and native CoreAudio playback; no external video window.
 gst = framework / "Versions" / "Current"
 if not gst.exists():
     gst = framework / "Versions" / "1.0"
 gst = gst.resolve()
 plugin_root = next(p for p in [gst / "lib" / "gstreamer-1.0", gst / "Libraries" / "gstreamer-1.0"] if p.is_dir())
-required = ["coreelements", "app", "videoparsersbad", "rtp", "udp", "libav", "playback", "autodetect"]
-optional = ["typefindfunctions", "videoconvertscale",
-            "audioconvert", "audioresample", "volume", "audioparsers", "rtpmanager"]
+required = ["coreelements", "app", "videoparsersbad", "rtp", "udp", "libav", "playback", "autodetect",
+            "audioconvert", "audioresample", "volume", "level", "osxaudio"]
+optional = ["typefindfunctions", "videoconvertscale", "audioparsers", "rtpmanager"]
 origins = {}
 pending = []
 formulae = {"openssl@3", "libplist"}
