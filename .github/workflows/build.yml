@@ -175,7 +175,7 @@ jobs:
             lipo "$APP/Contents/Helpers/$helper" -verify_arch arm64
             codesign --verify --strict "$APP/Contents/Helpers/$helper"
           done
-          for plugin in coreelements app videoparsersbad rtp udp libav playback autodetect; do
+          for plugin in coreelements app videoparsersbad rtp udp libav playback autodetect audioconvert audioresample volume level osxaudio; do
             test -f "$APP/Contents/Resources/AirPlay/lib/gstreamer-1.0/libgst$plugin.dylib"
           done
       - name: Compile and package
@@ -255,9 +255,9 @@ jobs:
           <key>CFBundleIdentifier</key><string>com.jimmypecmo.iPhoneRemote</string>
           <key>CFBundleName</key><string>iPhoneRemote</string>
           <key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleShortVersionString</key><string>0.3.1</string>
+          <key>CFBundleShortVersionString</key><string>1.1</string>
           <key>CFBundleIconFile</key><string>AppIcon</string>
-          <key>CFBundleVersion</key><string>4</string>
+          <key>CFBundleVersion</key><string>5</string>
           <key>LSMinimumSystemVersion</key><string>14.0</string>
           <key>NSBluetoothAlwaysUsageDescription</key><string>Advertise a Bluetooth keyboard and mouse to your paired iPhone.</string>
           <key>NSLocalNetworkUsageDescription</key><string>Receive your iPhone screen over your local Wi-Fi network when you start mirroring.</string>
