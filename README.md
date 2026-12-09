@@ -48,21 +48,21 @@ Download **[iPhoneRemote v1.0](https://github.com/JimmyPecmo/iPhoneRemote/releas
 
 Extract the downloaded archive if needed to get `iPhoneRemote.app`. The app can run from a user-owned folder, so installing it in a system-wide Applications folder is unnecessary.
 
-#### macOS security warning
+### macOS Security Warning
 
-macOS may report that Apple could not verify “iPhoneRemote.app” is free of malware that may harm your Mac or compromise your privacy.
+When opening iPhoneRemote, macOS may display the following warning:
 
-iPhoneRemote is an independent project. I cannot currently afford an Apple Developer Program membership, so builds are ad-hoc signed rather than signed with an Apple Developer ID and notarized. An inability to verify an unnotarized app is not the same as a positive malware detection.
+> Apple could not verify “iPhoneRemote.app” is free of malware that may harm your Mac or compromise your privacy.
 
-**Release v1.0 security information:** The maintainer reports reviewing the software and receiving zero detections when scanning the release with VirusTotal.
+iPhoneRemote is an independent project. I currently cannot afford an Apple Developer Program membership, so the app is ad-hoc signed and has not been notarized by Apple.
 
-- [View the v1.0 VirusTotal report](https://www.virustotal.com/gui/file/0061703cc525e18d1e7471a66175af66d781894a19a51821b5b56bc38fbf9ec6)
-- SHA-256 of the file identified by that report: `0061703cc525e18d1e7471a66175af66d781894a19a51821b5b56bc38fbf9ec6`
-- [Review the public source code](https://github.com/JimmyPecmo/iPhoneRemote) and [build workflow](.github/workflows/build.yml).
+Release v1.0 Information
 
-A zero-detection scan is useful evidence, not a guarantee of safety. Check that the file you downloaded matches the hash in the report; a different file or an extracted app bundle may have a different hash. Only download from the official release page, and make sure you understand that iPhoneRemote advertises a Bluetooth accessory and runs a local AirPlay receiver.
+- SHA-256: 0061703cc525e18d1e7471a66175af66d781894a19a51821b5b56bc38fbf9ec6
+- [VirusTotal report](https://www.virustotal.com/gui/file/0061703cc525e18d1e7471a66175af66d781894a19a51821b5b56bc38fbf9ec6)
+- [Review the public source code](https://github.com/JimmyPecmo/iPhoneRemote) and [build workflow](.github/workflows/build.yml)
 
-The macOS quarantine attribute identifies downloaded software and helps trigger security checks. Removing it can bypass those checks; it does not verify, sign or notarize the app. If your browser or macOS reports a malware detection or blocks the app, keep the security protections enabled and report the issue in [GitHub Issues](https://github.com/JimmyPecmo/iPhoneRemote/issues).
+The source code and build workflow are publicly available in this repository for inspection. Always download iPhoneRemote from the official GitHub Releases page and independently verify the software before running it.
 
 ### 2. Connect Bluetooth
 
