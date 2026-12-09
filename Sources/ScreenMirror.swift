@@ -24,8 +24,19 @@ enum MirrorQuality: Int, CaseIterable {
         }
     }
     var fps: String { self == .highRefresh ? "120" : "60" }
+    // Balanced uses the exact resolution negotiation from the working v1.0 build.
+    var receiverArguments: [String] { self == .balanced ? ["-fps","60"] : ["-s",resolution,"-fps",fps] }
     static var selected: MirrorQuality {
         MirrorQuality(rawValue:UserDefaults.standard.integer(forKey:"mirrorQuality")) ?? .balanced
+    }
+}
+
+enum MirrorAudio {
+    static var enabled: Bool { UserDefaults.standard.object(forKey:"mirrorAudio") as? Bool ?? true }
+    static func receiverArguments(enabled:Bool) -> [String] {
+        // Native output, with AirPlay's stream gain and CoreAudio's normal
+        // system output volume applied independently. No input capture.
+        enabled ? ["-as","osxaudiosink","-vol","0.5","-async","no"] : ["-a"]
     }
 }
 
@@ -37,6 +48,9 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
     var videoSizeChanged: ((CGSize?) -> Void)?
     private(set) var videoSize: CGSize?
     private var activeQuality = MirrorQuality.balanced
+    private(set) var audioEnabled = false
+    private var lastVideoAt: TimeInterval = 0
+    private var disconnectSince: TimeInterval?
     private var frameCount = 0
     private var packetGaps = 0
     private var displayBackpressure = 0
@@ -99,6 +113,8 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
         guard process == nil else { status?("Previous receiver is stopping. Please try again after it closes."); return }
         stopping = false; logOffset = 0; logTail = ""; previousConnections = -1
         activeQuality = .selected
+        audioEnabled = MirrorAudio.enabled
+        lastVideoAt = 0; disconnectSince = nil
         frameCount = 0; packetGaps = 0; displayBackpressure = 0; sampleFPS = 0
         sampleStart = 0
         let id = UUID()
@@ -175,7 +191,11 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
         let authentication = usePassword
             ? ["-pw",accessPassword]
             : ["-pin","-key",keyURL.path,"-reg",registerURL.path]
-        p.arguments = ["-rc","/dev/null","-n",receiverName,"-nh","-m",mac] + authentication + ["-d","1","-a","-s",activeQuality.resolution,"-fps",activeQuality.fps,"-vsync","no","-vrtp","pt=96 mtu=4096 config-interval=1 ! udpsink host=127.0.0.1 port=\(port) sync=false async=false"]
+        // Preserve the proven v1.0 packetization and authentication. Higher
+        // resolution / refresh rates are explicit opt-ins, not forced defaults.
+        p.arguments = ["-rc","/dev/null","-n",receiverName,"-nh","-m",mac] + authentication
+            + ["-d","1"] + MirrorAudio.receiverArguments(enabled:audioEnabled) + activeQuality.receiverArguments
+            + ["-vsync","no","-vrtp","pt=96 config-interval=1 ! udpsink host=127.0.0.1 port=\(port) sync=false async=false"]
         var env = ProcessInfo.processInfo.environment
         let contents = executable.deletingLastPathComponent().deletingLastPathComponent()
         let runtime = contents.appendingPathComponent("Resources/AirPlay")
@@ -234,7 +254,7 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
                 self.status?("AirPlay receiver exited (\(code)). " + (details.isEmpty ? "No diagnostic output." : "See receiver diagnostics."))
                 let alert = NSAlert()
                 alert.messageText = "Screen mirroring could not start"
-                alert.informativeText = "Receiver exit code: \(code)\n\n" + (details.isEmpty ? "No diagnostic output was produced." : "Receiver reported a startup error. Check local network permission and try again.")
+                alert.informativeText = "Receiver exit code: \(code)\n\n" + (details.isEmpty ? "No diagnostic output was produced." : "Receiver reported a startup error.") + "\n\nTry Balanced video quality, or disable iPhone audio in the phone menu and reconnect. Also check Local Network permission."
                 alert.addButton(withTitle:"OK")
                 alert.addButton(withTitle:"Copy Error")
                 if alert.runModal() == .alertSecondButtonReturn {
@@ -271,7 +291,8 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
         browser.searchForServices(ofType:"_airplay._tcp.",inDomain:"local.")
         let timer = Timer(timeInterval:12,repeats:false) { [weak self] _ in
             guard let self = self, self.session == id, self.running, !self.stopping, !self.receiverVisible, !self.announced else { return }
-            self.status?("AirPlay is running, but Bonjour discovery is not confirmed. Check Local Network permission and Wi-Fi. Receiver: \(self.receiverName)")
+            let credential = self.passwordMode ? " · Password: \(self.receiverPIN)" : ""
+            self.status?("AirPlay is running, but Bonjour discovery is not confirmed. Check Local Network permission and Wi-Fi. Receiver: \(self.receiverName)" + credential)
         }
         discoveryTimer = timer
         RunLoop.main.add(timer,forMode:.common)
@@ -296,7 +317,8 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
     private func pollDisconnect(_ url: URL) {
         guard let read = try? FileHandle(forReadingFrom:url) else { return }
         defer { try? read.close() }
-        guard let size = try? read.seekToEnd(), size > logOffset else { return }
+        guard let size = try? read.seekToEnd() else { return }
+        if size <= logOffset { checkDisconnected(); return }
         let from = max(logOffset,size > 65536 ? size-65536 : 0)
         try? read.seek(toOffset:from)
         guard let data = try? read.readToEnd() else { return }
@@ -304,7 +326,7 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
         let combined = logTail + String(decoding:data,as:UTF8.self)
         var lines = combined.components(separatedBy:"\n")
         logTail = String((lines.popLast() ?? "").suffix(2048))
-        var disconnected = false
+        let now = ProcessInfo.processInfo.systemUptime
         for line in lines {
             // These exact messages are emitted by UxPlay 1.73.7. Only expose
             // the challenge and a fixed diagnostic label, not raw debug data.
@@ -341,11 +363,21 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
             }
             if let range = line.range(of:"Open connections:"),
                let count = Int(line[range.upperBound...].trimmingCharacters(in:.whitespacesAndNewlines)) {
-                if count == 0 && previousConnections > 0 { disconnected = true }
+                if count == 0 && previousConnections > 0 { disconnectSince = now }
+                if count > 0 { disconnectSince = nil }
                 previousConnections = count
             }
         }
-        if announced && disconnected && previousConnections == 0 {
+        checkDisconnected()
+    }
+
+    private func checkDisconnected() {
+        // Audio and video can open/close separate connections. Do not tear
+        // down the receiver for a brief zero-count transition or while frames
+        // are still arriving, e.g. during renegotiation or device rotation.
+        guard announced, previousConnections == 0, let since = disconnectSince else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now-since >= 2 && now-lastVideoAt >= 2 {
             stop(message:"iPhone disconnected. Screen mirroring stopped.")
         }
     }
@@ -354,6 +386,7 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
         discoveryTimer?.invalidate(); discoveryTimer = nil
         discoveryBrowser?.stop(); discoveryBrowser?.delegate = nil; discoveryBrowser = nil
         receiverVisible = false; receiverPIN = ""
+        audioEnabled = false; disconnectSince = nil; lastVideoAt = 0
         disconnectTimer?.invalidate(); disconnectTimer = nil
         reader?.cancel(); reader = nil; socketFD = -1
         units.removeAll(); fragment = nil; timestamp = nil; sequence = nil; damaged = false
@@ -485,6 +518,7 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
         if !layer.isReadyForMoreMediaData { displayBackpressure += 1; layer.flush(); needKeyframe = true; if !keyframe { return } }
         layer.enqueue(sample); needKeyframe = false; layer.isHidden = false
         let now = ProcessInfo.processInfo.systemUptime
+        lastVideoAt = now
         if sampleStart == 0 { sampleStart = now; frameCount = 0 }
         frameCount += 1
         if now-sampleStart >= 1 {
