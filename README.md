@@ -6,6 +6,8 @@ iPhoneRemote is a lightweight, native macOS app that turns your Mac's keyboard, 
 
 Everything needed for mirroring is included in the Mac app. There is no companion app to install, no jailbreak, no USB cable, no Homebrew and no command-line setup.
 
+**[Download iPhoneRemote v1.0 for Apple silicon](https://github.com/JimmyPecmo/iPhoneRemote/releases/tag/v1.0)**
+
 ## Why iPhoneRemote?
 
 - **No administrator privileges:** runs as a regular macOS user. No privileged helper or system extension is required.
@@ -42,9 +44,9 @@ The distributed app is native arm64 and does not require Rosetta. Compatibility 
 
 ### 1. Get the Mac app
 
-Visit [GitHub Actions](https://github.com/JimmyPecmo/iPhoneRemote/actions), select a successful **Build iPhoneRemote** run and download the **iPhoneRemote-AppleSilicon** artifact. GitHub may require you to sign in to download workflow artifacts.
+Download **[iPhoneRemote v1.0](https://github.com/JimmyPecmo/iPhoneRemote/releases/tag/v1.0)** from GitHub Releases. Choose the packaged Mac app under Assets, rather than the source code archives.
 
-Extract the archive (and the inner `iPhoneRemote.zip`) to get `iPhoneRemote.app`. The app can run from a user-owned folder, so installing it in a system-wide Applications folder is unnecessary.
+Extract the downloaded archive if needed to get `iPhoneRemote.app`. The app can run from a user-owned folder, so installing it in a system-wide Applications folder is unnecessary.
 
 **Build status:** CI builds are ad-hoc signed, not Apple-notarized. If your browser or operating system reports malware or a security warning, do not override it. Verify the download and report the warning in [Issues](https://github.com/JimmyPecmo/iPhoneRemote/issues).
 
@@ -113,7 +115,7 @@ The Bluetooth mouse sends relative movement, not direct touchscreen coordinates.
 - **Bluetooth device missing:** check Bluetooth access on the Mac and look under AssistiveTouch's Bluetooth Devices on the iPhone. The advertised name may be your Mac's name.
 - **AirPlay receiver missing:** check Local Network permission and ensure both devices share a network that permits Bonjour/mDNS and device-to-device traffic. Guest networks and client isolation can interfere.
 - **Repeated password prompts:** use the password currently displayed by the app. Password authentication is the default; alternate PIN pairing is available in the three-dot menu when mirroring is stopped, but may be less compatible.
-- **Lag or choppy video:** network conditions and the iPhone's AirPlay encoder affect latency, resolution and frame rate. Recent builds offer selectable video quality presets and performance statistics in the three-dot menu. Requested frame rates are not guaranteed.
+- **Lag or choppy video:** network conditions and the iPhone's AirPlay encoder affect latency, resolution and frame rate. Try a stronger local Wi-Fi connection or move the devices closer together.
 - **Mouse or scrolling feels different:** adjust sensitivity and scroll speed in Settings. Some apps interpret mouse-wheel input differently from touchscreen gestures.
 - **No pointer:** ensure AssistiveTouch is enabled, the Bluetooth mouse is paired and the preview is focused.
 
