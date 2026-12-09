@@ -1066,6 +1066,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         qualityItem.submenu = qualityMenu; menu.addItem(qualityItem)
         add("Video performance",#selector(showMirrorPerformance))
+        let audioItem = NSMenuItem(title:"Play iPhone audio on Mac",action:#selector(toggleMirrorAudio),keyEquivalent:"")
+        audioItem.target = self; audioItem.state = MirrorAudio.enabled ? .on : .off
+        menu.addItem(audioItem)
         add("Full screen",#selector(togglePadFullScreen))
         add(floating ? "Disable always on top" : "Keep above other windows",#selector(toggleFloating))
         menu.addItem(.separator())
@@ -1080,6 +1083,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let alert = NSAlert()
         alert.messageText = profile.title
         alert.informativeText = (mirror.running ? "Stop mirroring and reconnect to apply the new quality setting. " : "This setting applies to the next connection. ") + "The iPhone determines the actual resolution and frame rate."
+        alert.addButton(withTitle:"OK"); alert.runModal()
+    }
+    @objc func toggleMirrorAudio() {
+        let enabled = !MirrorAudio.enabled
+        UserDefaults.standard.set(enabled,forKey:"mirrorAudio")
+        let alert = NSAlert()
+        alert.messageText = enabled ? "iPhone audio enabled" : "iPhone audio disabled"
+        alert.informativeText = (mirror.running ? "Stop mirroring and reconnect to apply this change. " : "This setting applies to the next connection. ") + (enabled ? "Use your iPhone’s AirPlay volume and your Mac’s normal output volume to adjust playback." : "Mirroring will use the video-only receiver.")
         alert.addButton(withTitle:"OK"); alert.runModal()
     }
     @objc func showMirrorPerformance() {
@@ -1319,6 +1330,11 @@ if CommandLine.arguments.contains("--self-test") {
     expect(fr.count == 5 && fr[0].0 == 20 && fr[1].0 == 4 && fr[4].1 == 2,"French AZERTY")
     expect(ClipboardKeys.encode("🙂",layout:0).isEmpty,"Unsupported characters")
     expect(HID.keyMap[53] == 41,"Escape usage")
+    expect(MirrorQuality.balanced.receiverArguments == ["-fps","60"],"Balanced retains v1.0 negotiation")
+    expect(MirrorQuality.sharp.receiverArguments == ["-s","2560x1440@60","-fps","60"],"High quality negotiation")
+    expect(MirrorQuality.highRefresh.receiverArguments.last == "120","Experimental refresh request")
+    expect(MirrorAudio.receiverArguments(enabled:false) == ["-a"],"Video-only fallback")
+    expect(MirrorAudio.receiverArguments(enabled:true).contains("osxaudiosink"),"Native macOS audio")
     var wheel = WheelPacer()
     wheel.add(0.4); expect(wheel.next(at:1) == nil,"Scroll fractional accumulation")
     wheel.add(0.6)
