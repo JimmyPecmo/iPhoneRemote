@@ -753,7 +753,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let captureHint = PhoneHintView(labelWithString:"")
     private let phoneMenuButton = NSButton(title:"⋯",target:nil,action:nil)
     private let fullScreenButton = NSButton(title:"⛶",target:nil,action:nil)
-    private let resizeGrip = PhoneResizeGrip()
     private var phoneRatio = PhoneGeometry.portraitRatio
     private var preferredShortSide: CGFloat = 300
     private var applyingPhoneSize = false
@@ -761,7 +760,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var connecting = false
     private var padOnly = false
     private var hintGeneration = 0
-    private var floating = true
+    private var floating = false
+    private var restartPending = false
+    private var allowUnauthenticated = false
     private var eventMonitor: Any?
     private var statusItem: NSStatusItem?
     private let naturalBox = NSButton(checkboxWithTitle:"Follow Mac scroll direction",target:nil,action:nil)
@@ -772,6 +773,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let reconnectBox = NSButton(checkboxWithTitle:"Reconnect automatically",target:nil,action:nil)
     private let menuBox = NSButton(checkboxWithTitle:"Keep menu bar icon",target:nil,action:nil)
     private let mediaBox = NSButton(checkboxWithTitle:"Forward media / F-row actions",target:nil,action:nil)
+    private let openAirPlayBox = NSButton(checkboxWithTitle:"Allow AirPlay without a password (trusted networks only)",target:nil,action:nil)
     private let layoutPopup = NSPopUpButton(frame:.zero,pullsDown:false)
     private let shortcutPopup = NSPopUpButton(frame:.zero,pullsDown:false)
     private var savedPresentation: NSApplication.PresentationOptions?
@@ -790,13 +792,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let height = min(760,max(520,visible-48))
         let width = (height-PhoneGeometry.bezelHeight)*PhoneGeometry.portraitRatio+PhoneGeometry.bezelWidth
         preferredShortSide = width-PhoneGeometry.bezelWidth
-        window = ImmersiveWindow(contentRect:NSRect(x:0,y:0,width:width,height:height),styleMask:[.borderless,.resizable],backing:.buffered,defer:false)
+        window = ImmersiveWindow(contentRect:NSRect(x:0,y:0,width:width,height:height),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         window.isReleasedWhenClosed = false
         window.acceptsMouseMovedEvents = true
         window.title = "iPhoneRemote"
         window.minSize = NSSize(width:200,height:200)
         window.isOpaque = false; window.backgroundColor = .clear; window.hasShadow = true
-        window.level = .floating
+        window.level = .normal
         window.delegate = self
         window.collectionBehavior = [.fullScreenNone]
         let root = NSView(); root.wantsLayer = true
@@ -808,8 +810,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let strip = PhoneDragStrip(); strip.translatesAutoresizingMaskIntoConstraints = false
         let caption = NSTextField(labelWithString:"iPhoneRemote")
         caption.font = .systemFont(ofSize:11,weight:.medium); caption.textColor = .secondaryLabelColor
-        let close = NSButton(title:"×",target:self,action:#selector(closePhone))
-        close.isBordered = false; close.font = .systemFont(ofSize:17,weight:.medium); close.toolTip = "Close phone"
         phoneMenuButton.target = self; phoneMenuButton.action = #selector(showPhoneMenu(_:))
         phoneMenuButton.isBordered = false; phoneMenuButton.font = .systemFont(ofSize:19,weight:.bold)
         phoneMenuButton.toolTip = "Phone menu"
@@ -819,13 +819,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let image = NSImage(systemSymbolName:"arrow.up.left.and.arrow.down.right",accessibilityDescription:"Full screen") {
             fullScreenButton.image = image; fullScreenButton.imagePosition = .imageOnly
         }
-        for view in [close,caption,fullScreenButton,phoneMenuButton] { view.translatesAutoresizingMaskIntoConstraints = false; strip.addSubview(view) }
+        for view in [caption,fullScreenButton,phoneMenuButton] { view.translatesAutoresizingMaskIntoConstraints = false; strip.addSubview(view) }
         // The screen is the entire input surface, with a rounded clipping mask.
         pad.phoneStyle = true; pad.translatesAutoresizingMaskIntoConstraints = false
         pad.layer?.cornerRadius = 28; pad.layer?.masksToBounds = true
         pad.mirror = mirror; mirror.attach(to:pad)
         pad.onCaptureChanged = { [weak self] captured in
-            self?.resizeGrip.isHidden = captured
             if captured { self?.hideCaptureHint() } else { self?.showCaptureHint() }
         }
         setupPanel.wantsLayer = true; setupPanel.translatesAutoresizingMaskIntoConstraints = false
@@ -862,17 +861,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         root.addSubview(pad)
         root.addSubview(setupPanel)
         root.addSubview(captureHint)
-        resizeGrip.translatesAutoresizingMaskIntoConstraints = false
-        resizeGrip.toolTip = "Drag to resize"
-        resizeGrip.onResize = { [weak self] frame,size in self?.resizePhone(from:frame,proposed:size) }
-        root.addSubview(resizeGrip)
         NSLayoutConstraint.activate([
             strip.topAnchor.constraint(equalTo:root.topAnchor,constant:3),
             strip.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:14),
             strip.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-14),
             strip.heightAnchor.constraint(equalToConstant:25),
-            close.leadingAnchor.constraint(equalTo:strip.leadingAnchor), close.centerYAnchor.constraint(equalTo:strip.centerYAnchor),
-            close.widthAnchor.constraint(equalToConstant:24),
             caption.centerXAnchor.constraint(equalTo:strip.centerXAnchor), caption.centerYAnchor.constraint(equalTo:strip.centerYAnchor),
             phoneMenuButton.trailingAnchor.constraint(equalTo:strip.trailingAnchor), phoneMenuButton.centerYAnchor.constraint(equalTo:strip.centerYAnchor),
             phoneMenuButton.widthAnchor.constraint(equalToConstant:28),
@@ -892,15 +885,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             captureHint.centerXAnchor.constraint(equalTo:pad.centerXAnchor),
             captureHint.bottomAnchor.constraint(equalTo:pad.bottomAnchor,constant:-22),
             captureHint.widthAnchor.constraint(lessThanOrEqualTo:pad.widthAnchor,constant:-18),
-            captureHint.heightAnchor.constraint(equalToConstant:28),
-            resizeGrip.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-4), resizeGrip.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:4),
-            resizeGrip.widthAnchor.constraint(equalToConstant:18), resizeGrip.heightAnchor.constraint(equalToConstant:18)
+            captureHint.heightAnchor.constraint(equalToConstant:28)
         ])
         mirror.videoSizeChanged = { [weak self] dimensions in self?.updatePhoneAspect(dimensions) }
         mirror.status = { [weak self] message in
             guard let self = self else { return }
             self.mirrorStatus.stringValue = message
-            if !self.mirror.running { self.connecting = false }
+            if !self.mirror.running {
+                self.connecting = false
+                if self.restartPending {
+                    self.restartPending = false
+                    self.connectPhone()
+                    return
+                }
+            }
             self.refreshPhone()
             if !self.mirror.layer.isHidden { self.showCaptureHint() }
         }
@@ -916,6 +914,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         settingsItem.target = self
         appMenu.addItem(settingsItem)
         appMenu.addItem(.separator())
+        let minimize = NSMenuItem(title:"Minimize",action:#selector(minimizePhone),keyEquivalent:"m")
+        minimize.target = self; appMenu.addItem(minimize)
         appMenu.addItem(withTitle:"Quit iPhoneRemote",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
         item.submenu = appMenu
         NSApp.mainMenu = menu
@@ -932,6 +932,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var phoneAvailable: NSRect {
         (window.screen ?? NSScreen.main)?.visibleFrame.insetBy(dx:8,dy:8) ?? NSRect(x:0,y:0,width:1200,height:800)
     }
+    private func contentSize(for frameSize:NSSize) -> NSSize {
+        window.contentRect(forFrameRect:NSRect(origin:.zero,size:frameSize)).size
+    }
+    private func frameSize(for contentSize:NSSize) -> NSSize {
+        window.frameRect(forContentRect:NSRect(origin:.zero,size:contentSize)).size
+    }
     private var phoneMinimum: CGFloat { mirror.videoSize == nil && !padOnly ? 245 : 145 }
     private func updatePhoneAspect(_ dimensions:CGSize?) {
         guard window != nil else { return }
@@ -940,7 +946,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard abs(newRatio-phoneRatio) > 0.005 else { return }
         phoneRatio = newRatio
         let available = phoneAvailable
-        let size = PhoneGeometry.size(shortSide:preferredShortSide,ratio:phoneRatio,available:available.size,minimum:phoneMinimum)
+        let content = PhoneGeometry.size(shortSide:preferredShortSide,ratio:phoneRatio,available:contentSize(for:available.size),minimum:phoneMinimum)
+        let size = frameSize(for:content)
         let old = window.frame
         let x = min(max(old.midX-size.width/2,available.minX),max(available.minX,available.maxX-size.width))
         let y = min(max(old.midY-size.height/2,available.minY),max(available.minY,available.maxY-size.height))
@@ -948,31 +955,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.setFrame(NSRect(origin:NSPoint(x:x,y:y),size:size),display:true)
         applyingPhoneSize = false
     }
-    private func resizePhone(from frame:NSRect,proposed:NSSize) {
-        guard immersiveWindow == nil else { return }
-        let available = phoneAvailable
-        let room = NSSize(width:max(1,available.maxX-frame.minX),height:max(1,frame.maxY-available.minY))
-        let short = PhoneGeometry.proposedShortSide(proposed,from:frame.size,ratio:phoneRatio)
-        let size = PhoneGeometry.size(shortSide:short,ratio:phoneRatio,available:room,minimum:phoneMinimum)
-        preferredShortSide = PhoneGeometry.shortSide(for:size,ratio:phoneRatio)
-        applyingPhoneSize = true
-        window.setFrame(NSRect(x:frame.minX,y:frame.maxY-size.height,width:size.width,height:size.height),display:true)
-        applyingPhoneSize = false
-    }
-    func windowWillResize(_ sender:NSWindow,to frameSize:NSSize) -> NSSize {
-        guard sender === window, !applyingPhoneSize else { return frameSize }
-        let short = PhoneGeometry.proposedShortSide(frameSize,from:sender.frame.size,ratio:phoneRatio)
-        return PhoneGeometry.size(shortSide:short,ratio:phoneRatio,available:phoneAvailable.size,minimum:phoneMinimum)
+    func windowWillResize(_ sender:NSWindow,to proposedFrame:NSSize) -> NSSize {
+        guard sender === window, !applyingPhoneSize else { return proposedFrame }
+        if pad.isControlling { pad.endCapture(); window.makeFirstResponder(nil); hid.release() }
+        let short = PhoneGeometry.proposedShortSide(contentSize(for:proposedFrame),from:contentSize(for:sender.frame.size),ratio:phoneRatio)
+        let content = PhoneGeometry.size(shortSide:short,ratio:phoneRatio,available:contentSize(for:phoneAvailable.size),minimum:phoneMinimum)
+        return frameSize(for:content)
     }
     func windowDidResize(_ notification:Notification) {
         guard let resized = notification.object as? NSWindow,resized === window,!applyingPhoneSize else { return }
-        preferredShortSide = PhoneGeometry.shortSide(for:resized.frame.size,ratio:phoneRatio)
+        preferredShortSide = PhoneGeometry.shortSide(for:contentSize(for:resized.frame.size),ratio:phoneRatio)
     }
     private func refreshPhone() {
         guard window != nil else { return }
         let live = !mirror.layer.isHidden
         fullScreenButton.isEnabled = live || padOnly
-        resizeGrip.isHidden = pad.isControlling
         if !live && !padOnly && immersiveWindow != nil { exitImmersive() }
         setupPanel.isHidden = live || padOnly
         connectionLabel.stringValue = (hid.connected ? "Bluetooth connected" : "Bluetooth not connected") + (mirror.running ? "  ·  AirPlay on" : "")
@@ -1016,6 +1013,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         refreshPhone()
     }
     @objc func disconnectPhone() {
+        restartPending = false
         connecting = false; padOnly = false
         window.makeFirstResponder(nil); pad.endCapture(); hid.release()
         if mirror.running { mirror.stop() }
@@ -1041,6 +1039,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         showCaptureHint()
     }
     @objc func closePhone() { window.close() }
+    @objc func minimizePhone() {
+        exitImmersive(); pad.endCapture(); window.makeFirstResponder(nil); hid.release()
+        window.miniaturize(nil)
+    }
+    func windowWillMiniaturize(_ notification:Notification) {
+        guard (notification.object as? NSWindow) === window else { return }
+        pad.endCapture(); window.makeFirstResponder(nil); hid.release()
+    }
     @objc func toggleFloating() {
         floating.toggle(); window.level = floating ? .floating : .normal
     }
@@ -1050,9 +1056,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         func add(_ title:String,_ action:Selector) {
             let item = NSMenuItem(title:title,action:action,keyEquivalent:""); item.target = self; menu.addItem(item)
         }
-        if mirror.running { add("Stop mirroring",#selector(disconnectPhone)) }
+        if mirror.running { add("Stop mirroring",#selector(disconnectPhone)); add("Restart mirroring",#selector(restartMirroring)) }
         else { add("Connect iPhone",#selector(connectPhone)) }
-        add(useAirPlayPassword ? "Use PIN pairing instead" : "Use password authentication instead",#selector(switchAirPlayAuthentication))
+        if !allowUnauthenticated { add(useAirPlayPassword ? "Use PIN pairing instead" : "Use password authentication instead",#selector(switchAirPlayAuthentication)) }
         add("Pair Bluetooth",#selector(startPairing))
         if padOnly && mirror.layer.isHidden { add("Return to setup",#selector(disconnectPhone)) }
         else { add("Control without mirroring",#selector(showPadOnly)) }
@@ -1074,7 +1080,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(.separator())
         let quick = NSMenuItem(title:"Quick Actions",action:nil,keyEquivalent:""); quick.submenu = actionMenu(); menu.addItem(quick)
         add("Type Clipboard",#selector(typeClipboard)); add("Input Status",#selector(showInputStatus))
-        add("Settings…",#selector(showSettings)); add("Close",#selector(closePhone))
+        add("Settings…",#selector(showSettings)); add("Minimize",#selector(minimizePhone)); add("Close",#selector(closePhone))
         menu.popUp(positioning:nil,at:NSPoint(x:0,y:sender.bounds.minY),in:sender)
     }
     @objc func selectMirrorQuality(_ sender:NSMenuItem) {
@@ -1082,8 +1088,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         UserDefaults.standard.set(profile.rawValue,forKey:"mirrorQuality")
         let alert = NSAlert()
         alert.messageText = profile.title
-        alert.informativeText = (mirror.running ? "Stop mirroring and reconnect to apply the new quality setting. " : "This setting applies to the next connection. ") + "The iPhone determines the actual resolution and frame rate."
-        alert.addButton(withTitle:"OK"); alert.runModal()
+        alert.informativeText = (mirror.running ? "Restart the receiver to apply this quality setting, then select it again on your iPhone. Bluetooth stays connected. " : "This setting applies to the next connection. ") + "The iPhone determines the actual resolution and frame rate."
+        if mirror.running {
+            alert.addButton(withTitle:"Restart Mirroring"); alert.addButton(withTitle:"Later")
+            if alert.runModal() == .alertFirstButtonReturn { restartMirroring() }
+        } else { alert.addButton(withTitle:"OK"); alert.runModal() }
+    }
+    @objc func restartMirroring() {
+        guard !restartPending else { return }
+        if !mirror.running { connectPhone(); return }
+        restartPending = true; connecting = true
+        window.makeFirstResponder(nil); pad.endCapture(); hid.release()
+        mirror.stop(message:"Restarting AirPlay receiver…")
+        refreshPhone()
     }
     @objc func toggleMirrorAudio() {
         let enabled = !MirrorAudio.enabled
@@ -1146,7 +1163,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             mirrorStatus.stringValue = "Screen receiver missing from this build. Please download the complete app ZIP."
             connecting = false; refreshPhone(); return
         }
-        mirror.start(executable:executable,usePassword:useAirPlayPassword)
+        mirror.start(executable:executable,usePassword:useAirPlayPassword,allowUnauthenticated:allowUnauthenticated)
         refreshPhone()
     }
     @objc func showSettings() {
@@ -1155,7 +1172,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let settings = settingsWindow {
             refreshSettings(); settings.makeKeyAndOrderFront(nil); return
         }
-        let settings = NSWindow(contentRect:NSRect(x:0,y:0,width:490,height:615),styleMask:[.titled,.closable],backing:.buffered,defer:false)
+        let settings = NSWindow(contentRect:NSRect(x:0,y:0,width:490,height:660),styleMask:[.titled,.closable],backing:.buffered,defer:false)
         settings.title = "iPhoneRemote Settings"; settings.isReleasedWhenClosed = false
         let root = NSView(); settings.contentView = root
         let heading = NSTextField(labelWithString:"Control Pad")
@@ -1178,13 +1195,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let buttons = NSStackView(views:[reset,done]); buttons.orientation = .horizontal; buttons.spacing = 8
         let checks = [naturalBox,momentumBox,swipeBox,lockBox,hideBox,reconnectBox,menuBox,mediaBox]
         for check in checks { check.target = self; check.action = #selector(saveSettings) }
+        openAirPlayBox.target = self; openAirPlayBox.action = #selector(toggleOpenAirPlay)
         layoutPopup.addItems(withTitles:["US ANSI","UK","German QWERTZ","French AZERTY"])
         shortcutPopup.addItems(withTitles:["Option + Escape","Control + Option + Escape","Shift + Option + Escape"])
         for popup in [layoutPopup,shortcutPopup] { popup.target = self; popup.action = #selector(saveSettings) }
         let layoutRow = NSStackView(views:[NSTextField(labelWithString:"iPhone keyboard layout (clipboard)"),layoutPopup])
         let shortcutRow = NSStackView(views:[NSTextField(labelWithString:"Exit shortcut"),shortcutPopup])
         for row in [layoutRow,shortcutRow] { row.orientation = .horizontal; row.spacing = 12; row.alignment = .centerY }
-        let stack = NSStackView(views:[heading,description,mouseRow,scrollRow]+checks+[layoutRow,shortcutRow,buttons])
+        let stack = NSStackView(views:[heading,description,mouseRow,scrollRow]+checks+[openAirPlayBox,layoutRow,shortcutRow,buttons])
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 9
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
@@ -1199,7 +1217,25 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         settingsWindow = settings
         refreshSettings(); settings.center(); settings.makeKeyAndOrderFront(nil)
     }
+    @objc func toggleOpenAirPlay() {
+        if openAirPlayBox.state == .on {
+            let alert = NSAlert()
+            alert.messageText = "Allow password-free AirPlay?"
+            alert.informativeText = "Anyone on the same reachable network may be able to connect to this receiver. Only enable on a private, trusted network. This option resets when you quit iPhoneRemote."
+            alert.addButton(withTitle:"Cancel"); alert.addButton(withTitle:"Allow for This Session")
+            guard alert.runModal() == .alertSecondButtonReturn else { refreshSettings(); return }
+            allowUnauthenticated = true
+        } else { allowUnauthenticated = false }
+        refreshSettings()
+        if mirror.running {
+            let alert = NSAlert(); alert.messageText = "Apply AirPlay access setting?"
+            alert.informativeText = "Restart the receiver to apply the change. Select the receiver again on your iPhone."
+            alert.addButton(withTitle:"Restart Mirroring"); alert.addButton(withTitle:"Later")
+            if alert.runModal() == .alertFirstButtonReturn { restartMirroring() }
+        }
+    }
     private func refreshSettings() {
+        openAirPlayBox.state = allowUnauthenticated ? .on : .off
         mouseSlider.doubleValue = InputPreferences.mouse
         scrollSlider.doubleValue = InputPreferences.scroll
         mouseValue.stringValue = "\(Int((mouseSlider.doubleValue * 100).rounded()))%"
@@ -1217,6 +1253,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         refreshSettings(); refreshMenuBar(); pad.needsDisplay = true
     }
     @objc func resetSettings() {
+        allowUnauthenticated = false
         UserDefaults.standard.set(InputPreferences.defaultMouse,forKey:InputPreferences.mouseKey)
         UserDefaults.standard.set(InputPreferences.defaultScroll,forKey:InputPreferences.scrollKey)
         for key in ["naturalScroll","scrollMomentum","trackpadSwipe","cursorLock","hideCursor","autoReconnect","menuBarMode","mediaFunctionKeys","keyboardLayout","exitShortcut"] { UserDefaults.standard.removeObject(forKey:key) }
@@ -1235,7 +1272,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.informativeText = hid.inputStatus + "\n" + pad.scrollDiagnostic + "\n\nIf Media is not subscribed, forget the old Bluetooth device on iPhone, quit both old and new app copies, launch this build, and pair again.\n\nIf the physical keys still control your Mac, enable standard function keys in Mac System Settings > Keyboard > Keyboard Shortcuts > Function Keys, or hold Fn/Globe while pressing the key. Test Volume Up in Quick Actions first."
         alert.runModal()
     }
-    @objc func showMain() { NSApp.activate(ignoringOtherApps:true); window.makeKeyAndOrderFront(nil) }
+    @objc func showMain() { NSApp.activate(ignoringOtherApps:true); if window.isMiniaturized { window.deminiaturize(nil) }; window.makeKeyAndOrderFront(nil) }
     private func actionMenu() -> NSMenu {
         let menu = NSMenu()
         for (title,tag) in [("Home",0x40),("Spotlight",0x221),("App Switcher (⌘ Tab)",-1),("Lock iPhone",0x30),("Show / Hide On-screen Keyboard",0x1AE),("Globe / Change Layout",0x29D),("Brightness Up",0x6F),("Brightness Down",0x70),("Volume Up",0xE9),("Volume Down",0xEA),("Mute",0xE2),("Play / Pause",0xCD),("Previous Track",0xB6),("Next Track",0xB5)] {
@@ -1303,7 +1340,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func windowWillClose(_ notification:Notification) {
         if let closing = notification.object as? NSWindow, closing === window {
-            connecting = false; padOnly = false
+            restartPending = false; connecting = false; padOnly = false
             pad.endCapture(); hid.release(); mirror.stop()
         }
     }
