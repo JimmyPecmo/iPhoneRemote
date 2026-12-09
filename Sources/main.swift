@@ -762,7 +762,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var hintGeneration = 0
     private var floating = false
     private var restartPending = false
-    private var allowUnauthenticated = false
+    private var allowUnauthenticated: Bool {
+        get { UserDefaults.standard.bool(forKey:"allowUnauthenticatedAirPlay") }
+        set { UserDefaults.standard.set(newValue,forKey:"allowUnauthenticatedAirPlay") }
+    }
     private var eventMonitor: Any?
     private var statusItem: NSStatusItem?
     private let naturalBox = NSButton(checkboxWithTitle:"Follow Mac scroll direction",target:nil,action:nil)
@@ -1221,8 +1224,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if openAirPlayBox.state == .on {
             let alert = NSAlert()
             alert.messageText = "Allow password-free AirPlay?"
-            alert.informativeText = "Anyone on the same reachable network may be able to connect to this receiver. Only enable on a private, trusted network. This option resets when you quit iPhoneRemote."
-            alert.addButton(withTitle:"Cancel"); alert.addButton(withTitle:"Allow for This Session")
+            alert.informativeText = "Anyone on the same reachable network may be able to connect to this receiver. Only enable on a private, trusted network. This setting is saved across app launches until you turn it off."
+            alert.addButton(withTitle:"Cancel"); alert.addButton(withTitle:"Allow Password-Free AirPlay")
             guard alert.runModal() == .alertSecondButtonReturn else { refreshSettings(); return }
             allowUnauthenticated = true
         } else { allowUnauthenticated = false }
@@ -1253,7 +1256,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         refreshSettings(); refreshMenuBar(); pad.needsDisplay = true
     }
     @objc func resetSettings() {
-        allowUnauthenticated = false
+        UserDefaults.standard.removeObject(forKey:"allowUnauthenticatedAirPlay")
         UserDefaults.standard.set(InputPreferences.defaultMouse,forKey:InputPreferences.mouseKey)
         UserDefaults.standard.set(InputPreferences.defaultScroll,forKey:InputPreferences.scrollKey)
         for key in ["naturalScroll","scrollMomentum","trackpadSwipe","cursorLock","hideCursor","autoReconnect","menuBarMode","mediaFunctionKeys","keyboardLayout","exitShortcut"] { UserDefaults.standard.removeObject(forKey:key) }
