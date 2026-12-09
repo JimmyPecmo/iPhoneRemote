@@ -193,9 +193,14 @@ final class ScreenMirror: NSObject, NetServiceBrowserDelegate {
             : ["-pin","-key",keyURL.path,"-reg",registerURL.path]
         // Preserve the proven v1.0 packetization and authentication. Higher
         // resolution / refresh rates are explicit opt-ins, not forced defaults.
-        p.arguments = ["-rc","/dev/null","-n",receiverName,"-nh","-m",mac] + authentication
-            + ["-d","1"] + MirrorAudio.receiverArguments(enabled:audioEnabled) + activeQuality.receiverArguments
-            + ["-vsync","no","-vrtp","pt=96 config-interval=1 ! udpsink host=127.0.0.1 port=\(port) sync=false async=false"]
+        var arguments: [String] = ["-rc","/dev/null","-n",receiverName,"-nh","-m",mac]
+        arguments.append(contentsOf:authentication)
+        arguments.append(contentsOf:["-d","1"])
+        arguments.append(contentsOf:MirrorAudio.receiverArguments(enabled:audioEnabled))
+        arguments.append(contentsOf:activeQuality.receiverArguments)
+        let videoPipeline = "pt=96 config-interval=1 ! udpsink host=127.0.0.1 port=\(port) sync=false async=false"
+        arguments.append(contentsOf:["-vsync","no","-vrtp",videoPipeline])
+        p.arguments = arguments
         var env = ProcessInfo.processInfo.environment
         let contents = executable.deletingLastPathComponent().deletingLastPathComponent()
         let runtime = contents.appendingPathComponent("Resources/AirPlay")
