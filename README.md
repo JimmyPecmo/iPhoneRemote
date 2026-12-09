@@ -48,7 +48,21 @@ Download **[iPhoneRemote v1.0](https://github.com/JimmyPecmo/iPhoneRemote/releas
 
 Extract the downloaded archive if needed to get `iPhoneRemote.app`. The app can run from a user-owned folder, so installing it in a system-wide Applications folder is unnecessary.
 
-**Build status:** CI builds are ad-hoc signed, not Apple-notarized. If your browser or operating system reports malware or a security warning, do not override it. Verify the download and report the warning in [Issues](https://github.com/JimmyPecmo/iPhoneRemote/issues).
+#### macOS security warning
+
+macOS may report that Apple could not verify “iPhoneRemote.app” is free of malware that may harm your Mac or compromise your privacy.
+
+iPhoneRemote is an independent project. I cannot currently afford an Apple Developer Program membership, so builds are ad-hoc signed rather than signed with an Apple Developer ID and notarized. An inability to verify an unnotarized app is not the same as a positive malware detection.
+
+**Release v1.0 security information:** The maintainer reports reviewing the software and receiving zero detections when scanning the release with VirusTotal.
+
+- [View the v1.0 VirusTotal report](https://www.virustotal.com/gui/file/0061703cc525e18d1e7471a66175af66d781894a19a51821b5b56bc38fbf9ec6)
+- SHA-256 of the file identified by that report: `0061703cc525e18d1e7471a66175af66d781894a19a51821b5b56bc38fbf9ec6`
+- [Review the public source code](https://github.com/JimmyPecmo/iPhoneRemote) and [build workflow](.github/workflows/build.yml).
+
+A zero-detection scan is useful evidence, not a guarantee of safety. Check that the file you downloaded matches the hash in the report; a different file or an extracted app bundle may have a different hash. Only download from the official release page, and make sure you understand that iPhoneRemote advertises a Bluetooth accessory and runs a local AirPlay receiver.
+
+The macOS quarantine attribute identifies downloaded software and helps trigger security checks. Removing it can bypass those checks; it does not verify, sign or notarize the app. If your browser or macOS reports a malware detection or blocks the app, keep the security protections enabled and report the issue in [GitHub Issues](https://github.com/JimmyPecmo/iPhoneRemote/issues).
 
 ### 2. Connect Bluetooth
 
