@@ -60,7 +60,7 @@ If you understand how the code works and would like to use the app, open Termina
 
 ```xattr -d com.apple.quarantine ~/Downloads/iPhoneRemote.app```
 
-This command removes the quarantine extended attribute from the file, which is automatically placed on the file when downloaded if it does not detect an Apple Developer signature (the case for this file) or detects other behavior. Do not run this command on files you do not understand and trust.
+This command removes the quarantine extended attribute from the file, which is automatically placed on the file when downloaded if it does not detect an Apple Developer signature (the case for this file) or detects other behavior. Do not run this command on files you do not understand and trust. This command does not verify or check the app, it just removes the attribute that prevents it from launching.
 
 Release v1.0 Information
 
