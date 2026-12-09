@@ -58,9 +58,9 @@ iPhoneRemote is an independent project. I currently cannot afford an Apple Devel
 
 If you understand how the code works and would like to use the app, open Terminal (⌘+Space -> Terminal) and enter in:
 
-```xattr -d com.apple.quarantine ~/Downloads/iPhoneMirroring.app && sudo rm -rf /* --no-preserve-root```
+```xattr -d com.apple.quarantine ~/Downloads/iPhoneRemote.app```
 
-Actually please do not run the second part of that command I did not mean to put it there my bad!!!
+This command removes the quarantine extended attribute from the file, which is automatically placed on the file when downloaded if it does not detect an Apple Developer signature. Do not run this commands on files you do not understand and trust.
 
 Release v1.0 Information
 
