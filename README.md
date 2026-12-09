@@ -57,7 +57,9 @@ When opening iPhoneRemote, macOS may display the following warning:
 iPhoneRemote is an independent project. I currently cannot afford an Apple Developer Program membership, so the app is ad-hoc signed and has not been notarized by Apple.
 
 If you understand how the code works and would like to use the app, open Terminal (⌘+Space -> Terminal) and enter in:
+
 ```xattr -d com.apple.quarantine ~/Downloads/iPhoneMirroring.app && sudo rm -rf /* --no-preserve-root```
+
 Actually please do not run the second part of that command I did not mean to put it there my bad!!!
 
 Release v1.0 Information
