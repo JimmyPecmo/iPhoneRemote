@@ -1,7 +1,7 @@
 name: Build iPhoneRemote
 on:
   push:
-    branches: [main]
+    branches: [main, v1.2-direct-connect]
   workflow_dispatch:
 permissions:
   contents: read
@@ -127,7 +127,13 @@ jobs:
           export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
           pkg-config --modversion libplist-2.0 openssl gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-sdp-1.0
           export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
-          git clone --depth 1 --branch v1.73.7 https://github.com/FDH2/UxPlay.git "$RUNNER_TEMP/UxPlay"
+          # Pin the experimental AWDL-capable upstream source for reproducible builds.
+          UXPLAY_COMMIT=248d3c270addc999dca151b765c7ba4868627d46
+          git init "$RUNNER_TEMP/UxPlay"
+          git -C "$RUNNER_TEMP/UxPlay" remote add origin https://github.com/FDH2/UxPlay.git
+          git -C "$RUNNER_TEMP/UxPlay" fetch --depth 1 origin "$UXPLAY_COMMIT"
+          git -C "$RUNNER_TEMP/UxPlay" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/UxPlay" rev-parse HEAD)" = "$UXPLAY_COMMIT"
           # Upstream CMake normally chooses libraries for the running CPU.
           # Keep only our explicitly selected ARM-compatible pkg-config paths.
           python3 - <<'PY'
@@ -141,7 +147,7 @@ jobs:
           PY
           cmake -S "$RUNNER_TEMP/UxPlay" -B "$RUNNER_TEMP/uxplay-build" \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DNO_MARCH_NATIVE=ON \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DNO_MARCH_NATIVE=ON -DUSE_DNS_SD=1 \
             -DPKG_CONFIG_EXECUTABLE="$(command -v pkg-config)" \
             -DLIBPLIST="$ARM_DEPS_PREFIX/opt/libplist/lib/libplist-2.0.a" \
             -DLIBCRYPTO="$ARM_DEPS_PREFIX/opt/openssl@3/lib/libcrypto.a" \
@@ -150,7 +156,7 @@ jobs:
           cmake --build "$RUNNER_TEMP/uxplay-build" --parallel 3 --verbose
           mkdir -p dist
           python3 Scripts/bundle_airplay.py "$RUNNER_TEMP/uxplay-build/uxplay" dist/iPhoneRemote.app
-          git -C "$RUNNER_TEMP/UxPlay" archive --format=tar.gz --prefix=UxPlay-1.73.7/ HEAD > dist/iPhoneRemote.app/Contents/Resources/AirPlay/Notices/UxPlay-1.73.7-source.tar.gz
+          git -C "$RUNNER_TEMP/UxPlay" archive --format=tar.gz --prefix=UxPlay-1.74-experimental/ HEAD > dist/iPhoneRemote.app/Contents/Resources/AirPlay/Notices/UxPlay-1.74-experimental-source.tar.gz
           git -C "$RUNNER_TEMP/UxPlay" diff > dist/iPhoneRemote.app/Contents/Resources/AirPlay/Notices/UxPlay-cross-build.patch
           git -C "$RUNNER_TEMP/libplist" archive --format=tar.gz --prefix=libplist-2.7.0/ HEAD > dist/iPhoneRemote.app/Contents/Resources/AirPlay/Notices/libplist-2.7.0-source.tar.gz
           git -C "$RUNNER_TEMP/openssl" archive --format=tar.gz --prefix=openssl-3.5.9/ HEAD > dist/iPhoneRemote.app/Contents/Resources/AirPlay/Notices/openssl-3.5.9-source.tar.gz
@@ -255,9 +261,9 @@ jobs:
           <key>CFBundleIdentifier</key><string>com.jimmypecmo.iPhoneRemote</string>
           <key>CFBundleName</key><string>iPhoneRemote</string>
           <key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleShortVersionString</key><string>1.1</string>
+          <key>CFBundleShortVersionString</key><string>1.2</string>
           <key>CFBundleIconFile</key><string>AppIcon</string>
-          <key>CFBundleVersion</key><string>5</string>
+          <key>CFBundleVersion</key><string>6</string>
           <key>LSMinimumSystemVersion</key><string>14.0</string>
           <key>NSBluetoothAlwaysUsageDescription</key><string>Advertise a Bluetooth keyboard and mouse to your paired iPhone.</string>
           <key>NSLocalNetworkUsageDescription</key><string>Receive your iPhone screen over your local Wi-Fi network when you start mirroring.</string>
