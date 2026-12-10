@@ -762,6 +762,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var hintGeneration = 0
     private var floating = false
     private var restartPending = false
+    private var directConnect: Bool {
+        get { UserDefaults.standard.bool(forKey:"directConnectExperimental") }
+        set { UserDefaults.standard.set(newValue,forKey:"directConnectExperimental") }
+    }
     private var allowUnauthenticated: Bool {
         get { UserDefaults.standard.bool(forKey:"allowUnauthenticatedAirPlay") }
         set { UserDefaults.standard.set(newValue,forKey:"allowUnauthenticatedAirPlay") }
@@ -776,6 +780,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let reconnectBox = NSButton(checkboxWithTitle:"Reconnect automatically",target:nil,action:nil)
     private let menuBox = NSButton(checkboxWithTitle:"Keep menu bar icon",target:nil,action:nil)
     private let mediaBox = NSButton(checkboxWithTitle:"Forward media / F-row actions",target:nil,action:nil)
+    private let directConnectBox = NSButton(checkboxWithTitle:"Direct Connect (experimental, nearby devices)",target:nil,action:nil)
     private let openAirPlayBox = NSButton(checkboxWithTitle:"Allow AirPlay without a password (trusted networks only)",target:nil,action:nil)
     private let layoutPopup = NSPopUpButton(frame:.zero,pullsDown:false)
     private let shortcutPopup = NSPopUpButton(frame:.zero,pullsDown:false)
@@ -1061,7 +1066,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if mirror.running { add("Stop mirroring",#selector(disconnectPhone)); add("Restart mirroring",#selector(restartMirroring)) }
         else { add("Connect iPhone",#selector(connectPhone)) }
-        if !allowUnauthenticated { add(useAirPlayPassword ? "Use PIN pairing instead" : "Use password authentication instead",#selector(switchAirPlayAuthentication)) }
+        if !directConnect && !allowUnauthenticated { add(useAirPlayPassword ? "Use PIN pairing instead" : "Use password authentication instead",#selector(switchAirPlayAuthentication)) }
+        let directItem = NSMenuItem(title:"Direct Connect (experimental)",action:#selector(toggleDirectConnectFromMenu),keyEquivalent:"")
+        directItem.target = self; directItem.state = directConnect ? .on : .off; menu.addItem(directItem)
         add("Pair Bluetooth",#selector(startPairing))
         if padOnly && mirror.layer.isHidden { add("Return to setup",#selector(disconnectPhone)) }
         else { add("Control without mirroring",#selector(showPadOnly)) }
@@ -1166,7 +1173,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             mirrorStatus.stringValue = "Screen receiver missing from this build. Please download the complete app ZIP."
             connecting = false; refreshPhone(); return
         }
-        mirror.start(executable:executable,usePassword:useAirPlayPassword,allowUnauthenticated:allowUnauthenticated)
+        mirror.start(executable:executable,usePassword:useAirPlayPassword,allowUnauthenticated:allowUnauthenticated,direct:directConnect)
         refreshPhone()
     }
     @objc func showSettings() {
@@ -1175,7 +1182,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let settings = settingsWindow {
             refreshSettings(); settings.makeKeyAndOrderFront(nil); return
         }
-        let settings = NSWindow(contentRect:NSRect(x:0,y:0,width:490,height:660),styleMask:[.titled,.closable],backing:.buffered,defer:false)
+        let settings = NSWindow(contentRect:NSRect(x:0,y:0,width:490,height:705),styleMask:[.titled,.closable],backing:.buffered,defer:false)
         settings.title = "iPhoneRemote Settings"; settings.isReleasedWhenClosed = false
         let root = NSView(); settings.contentView = root
         let heading = NSTextField(labelWithString:"Control Pad")
@@ -1199,13 +1206,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let checks = [naturalBox,momentumBox,swipeBox,lockBox,hideBox,reconnectBox,menuBox,mediaBox]
         for check in checks { check.target = self; check.action = #selector(saveSettings) }
         openAirPlayBox.target = self; openAirPlayBox.action = #selector(toggleOpenAirPlay)
+        directConnectBox.target = self; directConnectBox.action = #selector(toggleDirectConnectFromSettings)
         layoutPopup.addItems(withTitles:["US ANSI","UK","German QWERTZ","French AZERTY"])
         shortcutPopup.addItems(withTitles:["Option + Escape","Control + Option + Escape","Shift + Option + Escape"])
         for popup in [layoutPopup,shortcutPopup] { popup.target = self; popup.action = #selector(saveSettings) }
         let layoutRow = NSStackView(views:[NSTextField(labelWithString:"iPhone keyboard layout (clipboard)"),layoutPopup])
         let shortcutRow = NSStackView(views:[NSTextField(labelWithString:"Exit shortcut"),shortcutPopup])
         for row in [layoutRow,shortcutRow] { row.orientation = .horizontal; row.spacing = 12; row.alignment = .centerY }
-        let stack = NSStackView(views:[heading,description,mouseRow,scrollRow]+checks+[openAirPlayBox,layoutRow,shortcutRow,buttons])
+        let stack = NSStackView(views:[heading,description,mouseRow,scrollRow]+checks+[directConnectBox,openAirPlayBox,layoutRow,shortcutRow,buttons])
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 9
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
@@ -1219,6 +1227,32 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ])
         settingsWindow = settings
         refreshSettings(); settings.center(); settings.makeKeyAndOrderFront(nil)
+    }
+    @objc func toggleDirectConnectFromMenu() { setDirectConnect(!directConnect) }
+    @objc func toggleDirectConnectFromSettings() { setDirectConnect(directConnectBox.state == .on) }
+    private func setDirectConnect(_ enabled:Bool) {
+        if enabled {
+            let alert = NSAlert()
+            alert.messageText = "Enable experimental Direct Connect?"
+            alert.informativeText = "For nearby iPhones on a different network or without a router. Keep Wi-Fi and Bluetooth enabled on both devices. Enable AirPlay Receiver in macOS System Settings > General > AirDrop & Continuity. Direct Connect requires first-time PIN pairing even when password-free standard AirPlay is selected. Select iPhoneRemote Direct, not your Mac’s built-in receiver. This mode is experimental."
+            alert.addButton(withTitle:"Enable Direct Connect"); alert.addButton(withTitle:"Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { refreshDirectConnectControls(); return }
+        }
+        directConnect = enabled
+        refreshDirectConnectControls()
+        if mirror.running {
+            let alert = NSAlert()
+            alert.messageText = "Apply connection mode?"
+            alert.informativeText = "Restart mirroring to apply the new connection mode. Bluetooth remains connected."
+            alert.addButton(withTitle:"Restart Mirroring"); alert.addButton(withTitle:"Later")
+            if alert.runModal() == .alertFirstButtonReturn { restartMirroring() }
+        }
+    }
+    private func refreshDirectConnectControls() {
+        directConnectBox.state = directConnect ? .on : .off
+        openAirPlayBox.state = allowUnauthenticated ? .on : .off
+        openAirPlayBox.isEnabled = !directConnect
+        openAirPlayBox.toolTip = directConnect ? "Direct Connect requires PIN pairing. Your saved standard AirPlay preference is unchanged." : nil
     }
     @objc func toggleOpenAirPlay() {
         if openAirPlayBox.state == .on {
@@ -1238,7 +1272,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     private func refreshSettings() {
-        openAirPlayBox.state = allowUnauthenticated ? .on : .off
+        refreshDirectConnectControls()
         mouseSlider.doubleValue = InputPreferences.mouse
         scrollSlider.doubleValue = InputPreferences.scroll
         mouseValue.stringValue = "\(Int((mouseSlider.doubleValue * 100).rounded()))%"
@@ -1257,6 +1291,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc func resetSettings() {
         UserDefaults.standard.removeObject(forKey:"allowUnauthenticatedAirPlay")
+        UserDefaults.standard.removeObject(forKey:"directConnectExperimental")
         UserDefaults.standard.set(InputPreferences.defaultMouse,forKey:InputPreferences.mouseKey)
         UserDefaults.standard.set(InputPreferences.defaultScroll,forKey:InputPreferences.scrollKey)
         for key in ["naturalScroll","scrollMomentum","trackpadSwipe","cursorLock","hideCursor","autoReconnect","menuBarMode","mediaFunctionKeys","keyboardLayout","exitShortcut"] { UserDefaults.standard.removeObject(forKey:key) }
