@@ -56,13 +56,25 @@ def run(*cmd):
 def fetch(name):
     url, digest = urls[name]
     path = root/name
-    run('curl','-fsSL','--max-time','45','--retry','1',url,'-o',str(path))
-    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-        raise ValueError('checksum mismatch')
+    candidates=[url]
+    if name=='zlib-1.3.1.tar.gz':
+        candidates += ['https://gstreamer.freedesktop.org/src/mirror/'+name, 'https://github.com/madler/zlib/releases/download/v1.3.1/'+name, 'https://distfiles.macports.org/zlib/'+name,'https://sources.buildroot.net/zlib/'+name,'https://www.zlib.net/fossils/'+name]
+    for candidate in candidates:
+        try:
+            run('curl','-fsSL','--max-time','25',candidate,'-o',str(path))
+        except subprocess.SubprocessError:
+            continue
+        if hashlib.sha256(path.read_bytes()).hexdigest() == digest:
+            urls[name][0] = candidate
+            print('SELECTED', candidate)
+            return
+    raise ValueError('No matching archive')
 def repo(name,url,ref):
     run('git','clone','-q','--depth','1','--branch',ref,url,name)
     if name == 'cerbero' and subprocess.check_output(['git','-C',name,'rev-parse','HEAD']).strip() != b'c8981c6e66a7c877a9a9a9cdc7a14668296f3f64':
         raise ValueError('Unexpected Cerbero commit')
+    if name == 'libffi' and subprocess.check_output(['git','-C',name,'rev-parse','HEAD']).strip() != b'258a091198308063770643cf74a0deb6e121196c':
+        raise ValueError('Unexpected libffi commit')
     run('git','-C',name,'archive','--format=tar.gz','--prefix='+name+'-'+ref+'/', '-o',str((root/(name+'-'+ref+'.tar.gz')).resolve()),'HEAD')
     print('COMMIT', name, subprocess.check_output(['git','-C',name,'rev-parse','HEAD']).decode().strip())
 repos={'cerbero':('https://github.com/GStreamer/cerbero.git','1.26.9'),'libffi':('https://gitlab.freedesktop.org/gstreamer/meson-ports/libffi.git','meson-3.2.9999.3')}
