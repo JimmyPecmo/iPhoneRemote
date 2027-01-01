@@ -1,0 +1,46 @@
+name: Inspect published downloads
+on:
+  push:
+    branches: [audit/release-inventory]
+permissions: {}
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: python
+        run: |
+          import io,zipfile,hashlib,subprocess,re,tarfile
+          for tag,url,expected in [["v1.1","https://github.com/JimmyPecmo/iPhoneRemote/releases/download/v1.1/iPhoneRemote-AppleSilicon.zip","9bec6332b48da41ec16bf7fd9ad76f7b69924f0c962da06745167915dab8acc0"],["v1.0","https://github.com/JimmyPecmo/iPhoneRemote/releases/download/v1.0/iPhoneRemote-AppleSilicon.zip","0061703cc525e18d1e7471a66175af66d781894a19a51821b5b56bc38fbf9ec6"]]:
+              raw=subprocess.check_output(['curl','-fsSL','--retry','2',url])
+              assert hashlib.sha256(raw).hexdigest()==expected
+              print('CHECK',tag,'verified')
+              def scan(raw,depth=0):
+                  z=zipfile.ZipFile(io.BytesIO(raw))
+                  assert sum(f.file_size for f in z.infolist()) < 700000000
+                  libs=[]; notices=[]; paths=set()
+                  for n in z.namelist():
+                      if n.endswith('/'): continue
+                      b=z.read(n)
+                      if n.endswith('.zip') and not depth:
+                          print('CHECK nested ZIP')
+                          scan(b,1)
+                          continue
+                      if '/Notices/' in n:
+                          name=n.split('/Notices/')[-1]
+                          notices.append(name)
+                          if name.endswith('.tar.gz'):
+                              with tarfile.open(fileobj=io.BytesIO(b)) as t:
+                                  print('CHECK source',name,len(t.getmembers()),sum(m.name.lower().endswith(('copying','license','license.txt','license.md','copying.lessER'.lower())) for m in t))
+                          if name.endswith('patch'): print('CHECK patch size',len(b))
+                      if n.endswith('.dylib'): libs.append(n.split('/')[-1])
+                      if n.split('/')[-1].startswith(('._','.DS_Store')): paths.add('Finder metadata')
+                      if '/Notices/' not in n:
+                          s=(n.encode()+b).replace(bytes([0]),b'').lower()
+                          for needle,label in [(b'/users/runner/', 'runner'),(b'/private/var/folders/','temp'),(b'/home/','linux home'),(b'/users/','user path')]:
+                              if needle in s.replace(b'/users/runner/',b'') or (label=='runner' and needle in s):
+                                  paths.add(label+' in '+('library' if n.endswith('.dylib') else 'helper' if '/Helpers/' in n else 'app'))
+                  if libs:
+                      print('CHECK libs',len(libs),sorted(libs))
+                      print('CHECK notices',len(notices),sorted(set(n.split('/')[0] for n in notices)))
+                      print('CHECK paths',sorted(paths))
+              scan(raw)
