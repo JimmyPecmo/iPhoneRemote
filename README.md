@@ -130,6 +130,16 @@ The workflow builds and tests the arm64 app on an Apple silicon runner and packa
 
 ## Building and licensing
 
+### Local build on Apple silicon
+
+Run `bash Scripts/build-local.sh --check` to check prerequisites without installing software. Use native Terminal with Xcode command line tools, Python 3, CMake, pkg-config, Autoconf, Automake, GNU Libtool and the GStreamer 1.26.11 runtime and development SDK. These tools are only for building.
+
+If you choose to install the pinned GStreamer packages, `bash Scripts/build-local.sh --install-sdk` prompts for confirmation, downloads and verifies both installers, then requests administrator privileges. This changes the system-wide GStreamer framework and may replace a different version. Skip this step if you want to keep your current SDK.
+
+Once the checks pass, run `bash Scripts/build-local.sh`. The build downloads upstream sources, compiles in a private temporary directory, and tests the packaged app before copying it to `dist/iPhoneRemote-v1.1.1-AppleSilicon.zip`. It checks the extracted ZIP entries for the local account name and home path. Short usernames can cause false matches. Review any match before publishing.
+
+### GitHub Actions
+
 Run **Build iPhoneRemote** from GitHub Actions. For v1.1.1, extract the `unpack-for-release` artifact once and distribute only the enclosed `iPhoneRemote-v1.1.1-AppleSilicon.zip`. The build checks the Swift executable for common local paths and verifies the archive structure. Test Bluetooth input, audio and video on an Apple silicon Mac with an iPhone.
 
 The project's original material is dedicated under [CC0 1.0 Universal](LICENSE) to the extent of the author's rights. Bundled dependencies and upstream patches have [separate terms](THIRD_PARTY.md).
