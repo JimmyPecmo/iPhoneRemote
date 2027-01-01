@@ -6,7 +6,7 @@ iPhoneRemote is a lightweight, native macOS app that turns your Mac's keyboard, 
 
 Everything needed for mirroring is included in the Mac app. There is no companion app to install, no jailbreak, no USB cable, no Homebrew and no command-line setup.
 
-**[Download iPhoneRemote v1.0 for Apple silicon](https://github.com/JimmyPecmo/iPhoneRemote/releases/tag/v1.0)**
+**[Download iPhoneRemote for Apple silicon](https://github.com/JimmyPecmo/iPhoneRemote/releases/latest)**
 
 ## Why iPhoneRemote?
 
@@ -44,31 +44,11 @@ The distributed app is native arm64 and does not require Rosetta. Compatibility 
 
 ### 1. Get the Mac app
 
-Download **[iPhoneRemote v1.0](https://github.com/JimmyPecmo/iPhoneRemote/releases/tag/v1.0)** from GitHub Releases. Choose the packaged Mac app under Assets, rather than the source code archives.
+Download **[iPhoneRemote](https://github.com/JimmyPecmo/iPhoneRemote/releases/latest)** from GitHub Releases. Choose the packaged Mac app under Assets, rather than the source code archives.
 
-Extract the downloaded archive if needed to get `iPhoneRemote.app`. The app can run from a user-owned folder, so installing it in a system-wide Applications folder is unnecessary.
+Unzip the download. Older releases contain a second ZIP that you also need to unpack. Keep the entire `iPhoneRemote.app` bundle together and move it to Applications or a user-owned folder.
 
-### macOS Security Warning
-
-When opening iPhoneRemote, macOS may display the following warning:
-
-> Apple could not verify “iPhoneRemote.app” is free of malware that may harm your Mac or compromise your privacy.
-
-iPhoneRemote is an independent project. I currently cannot afford an Apple Developer Program membership, so the app is ad-hoc signed and has not been notarized by Apple.
-
-If you understand how the code works and would like to use the app, open Terminal (⌘+Space -> Terminal) and enter in:
-
-```xattr -d com.apple.quarantine ~/Downloads/iPhoneRemote.app```
-
-This command removes the quarantine extended attribute from the file, which is automatically placed on the file when downloaded if it does not detect an Apple Developer signature (the case for this file) or detects other behavior. Do not run this command on files you do not understand and trust. This command does not verify or check the app, it just removes the attribute that prevents it from launching.
-
-Release v1.0 Information
-
-- SHA-256: 0061703cc525e18d1e7471a66175af66d781894a19a51821b5b56bc38fbf9ec6
-- [VirusTotal report](https://www.virustotal.com/gui/file/0061703cc525e18d1e7471a66175af66d781894a19a51821b5b56bc38fbf9ec6)
-- [Review the public source code](https://github.com/JimmyPecmo/iPhoneRemote) and [build workflow](.github/workflows/build.yml)
-
-The source code and build workflow are publicly available in this repository for inspection. Always download iPhoneRemote from the official GitHub Releases page and independently verify the software before running it.
+The app is ad hoc signed and has not been notarized by Apple. macOS may prevent it from opening. Review the [source](Sources) and [build workflow](.github/workflows/build.yml) before deciding whether to run it.
 
 ### 2. Connect Bluetooth
 
@@ -124,7 +104,7 @@ Because the app receives keyboard and mouse events in its own focused control su
 
 ### AirPlay: receiving the screen
 
-The app includes [UxPlay](https://github.com/FDH2/UxPlay) and the required [GStreamer](https://gstreamer.freedesktop.org/) runtime. UxPlay advertises a local AirPlay receiver, accepts the iPhone's authenticated mirroring connection and forwards H.264 video over a loopback RTP socket to the Mac app.
+The app includes [UxPlay](https://github.com/FDH2/UxPlay) and the required [GStreamer](https://gstreamer.freedesktop.org/) runtime. UxPlay advertises a local AirPlay receiver, accepts the iPhone’s mirroring connection and forwards H.264 video over a loopback RTP socket to the Mac app.
 
 Swift reassembles the video and displays it using Apple's AVFoundation/Core Media APIs. There is no Mac screen capture, external video player or internet relay involved. Audio is not forwarded by the current implementation.
 
@@ -147,6 +127,12 @@ The Bluetooth mouse sends relative movement, not direct touchscreen coordinates.
 - `.github/workflows/build.yml` — GitHub Actions build, tests and Apple silicon app packaging.
 
 The workflow cross-compiles the arm64 app on an Intel macOS runner and packages its dependencies into a single app bundle.
+
+## Building and licensing
+
+Run **Build iPhoneRemote** from GitHub Actions. For v1.1.1, extract the `unpack-for-release` artifact once and distribute only the enclosed `iPhoneRemote-v1.1.1-AppleSilicon.zip`. The build checks the Swift executable for common local paths and verifies the archive structure. Test Bluetooth input, audio and video on an Apple silicon Mac with an iPhone.
+
+The project's original material is dedicated under [CC0 1.0 Universal](LICENSE) to the extent of the author's rights. Bundled dependencies and upstream patches have [separate terms](THIRD_PARTY.md).
 
 ## Feedback
 

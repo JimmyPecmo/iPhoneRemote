@@ -1,7 +1,7 @@
 name: Build iPhoneRemote
 on:
   push:
-    branches: [main]
+    branches: [main, release/1.1.1]
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,7 +12,9 @@ jobs:
   build:
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Restore finished AirPlay runtime
         id: runtime-cache
         uses: actions/cache/restore@v4
@@ -255,9 +257,9 @@ jobs:
           <key>CFBundleIdentifier</key><string>com.jimmypecmo.iPhoneRemote</string>
           <key>CFBundleName</key><string>iPhoneRemote</string>
           <key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleShortVersionString</key><string>1.1</string>
+          <key>CFBundleShortVersionString</key><string>1.1.1</string>
           <key>CFBundleIconFile</key><string>AppIcon</string>
-          <key>CFBundleVersion</key><string>5</string>
+          <key>CFBundleVersion</key><string>6</string>
           <key>LSMinimumSystemVersion</key><string>14.0</string>
           <key>NSBluetoothAlwaysUsageDescription</key><string>Advertise a Bluetooth keyboard and mouse to your paired iPhone.</string>
           <key>NSLocalNetworkUsageDescription</key><string>Receive your iPhone screen over your local Wi-Fi network when you start mirroring.</string>
@@ -266,13 +268,17 @@ jobs:
           </dict></plist>
           PLIST
           plutil -lint "$APP/Contents/Info.plist"
+          cp LICENSE THIRD_PARTY.md "$APP/Contents/Resources/"
+          cp .github/workflows/build.yml Scripts/bundle_airplay.py "$APP/Contents/Resources/AirPlay/Notices/"
           codesign --force --sign - "$APP"
           codesign --verify --deep --strict "$APP"
           file "$APP/Contents/MacOS/iPhoneRemote"
-          ditto -c -k --keepParent "$APP" dist/iPhoneRemote.zip
-      - uses: actions/upload-artifact@v4
+          ditto -c -k --norsrc --keepParent "$APP" dist/iPhoneRemote-v1.1.1-AppleSilicon.zip
+          python3 Scripts/check_release.py dist/iPhoneRemote-v1.1.1-AppleSilicon.zip
+          shasum -a 256 dist/iPhoneRemote-v1.1.1-AppleSilicon.zip
+      - uses: actions/upload-artifact@v6
         with:
-          name: iPhoneRemote-AppleSilicon
-          path: dist/iPhoneRemote.zip
+          name: unpack-for-release
+          path: dist/iPhoneRemote-v1.1.1-AppleSilicon.zip
           if-no-files-found: error
           compression-level: 0
