@@ -36,6 +36,12 @@ jobs:
                       if n.split('/')[-1].startswith(('._','.DS_Store')): paths.add('Finder metadata')
                       if '/Notices/' not in n:
                           s=(n.encode()+b).replace(bytes([0]),b'').lower()
+                          for hit in re.finditer(rb'/(users|home)/([^/\s]{0,64})/',s):
+                              account=hit.group(2)
+                              who='CI' if account in (b'runner',b'buildbot',b'cerbero',b'builder',b'build',b'jenkins',b'gstbuild') else 'placeholder' if account in (b'%s',b'~',b'..',b'shared',b'username',b'user') else 'unclassified'
+                              paths.add(who+' in '+n.split('/')[-1]+' project-folder='+str(b'iphoneremote' in s[hit.end():hit.end()+140]))
+                          if n.endswith('libavcodec.61.dylib'):
+                              print('CHECK ffmpeg flags',[(x,x.encode() in b) for x in ['--enable-gpl','--enable-nonfree','--disable-gpl']])
                           for needle,label in [(b'/users/runner/', 'runner'),(b'/private/var/folders/','temp'),(b'/home/','linux home'),(b'/users/','user path')]:
                               if needle in s.replace(b'/users/runner/',b'') or (label=='runner' and needle in s):
                                   paths.add(label+' in '+('library' if n.endswith('.dylib') else 'helper' if '/Helpers/' in n else 'app'))
