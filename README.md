@@ -1,5 +1,7 @@
 # iPhoneRemote
 
+[![Listed on OpenMacApps](https://openmacapps.com/badge-large.svg)](https://openmacapps.com/apps/iphoneremote/)
+
 **Control your iPhone from your Mac — no administrator access, no Accessibility permission, and no iPhone app required.**
 
 iPhoneRemote is a lightweight, native macOS app that turns your Mac's keyboard, mouse and trackpad into a wireless controller for your iPhone. With optional AirPlay mirroring, your iPhone appears in a resizable, floating window on your desktop. Click the preview, then type, click and scroll as you normally would.
