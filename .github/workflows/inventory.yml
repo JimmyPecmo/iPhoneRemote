@@ -1,4 +1,4 @@
-name: Inspect published downloads
+name: Check upstream distribution references
 on:
   push:
     branches: [audit/release-inventory]
@@ -9,44 +9,11 @@ jobs:
     steps:
       - shell: python
         run: |
-          import io,zipfile,hashlib,subprocess,re,tarfile
-          for tag,url,expected in [["v1.1","https://github.com/JimmyPecmo/iPhoneRemote/releases/download/v1.1/iPhoneRemote-AppleSilicon.zip","9bec6332b48da41ec16bf7fd9ad76f7b69924f0c962da06745167915dab8acc0"],["v1.0","https://github.com/JimmyPecmo/iPhoneRemote/releases/download/v1.0/iPhoneRemote-AppleSilicon.zip","0061703cc525e18d1e7471a66175af66d781894a19a51821b5b56bc38fbf9ec6"]]:
-              raw=subprocess.check_output(['curl','-fsSL','--retry','2',url])
-              assert hashlib.sha256(raw).hexdigest()==expected
-              print('CHECK',tag,'verified')
-              def scan(raw,depth=0):
-                  z=zipfile.ZipFile(io.BytesIO(raw))
-                  assert sum(f.file_size for f in z.infolist()) < 700000000
-                  libs=[]; notices=[]; paths=set()
-                  for n in z.namelist():
-                      if n.endswith('/'): continue
-                      b=z.read(n)
-                      if n.endswith('.zip') and not depth:
-                          print('CHECK nested ZIP')
-                          scan(b,1)
-                          continue
-                      if '/Notices/' in n:
-                          name=n.split('/Notices/')[-1]
-                          notices.append(name)
-                          if name.endswith('.tar.gz'):
-                              with tarfile.open(fileobj=io.BytesIO(b)) as t:
-                                  print('CHECK source',name,len(t.getmembers()),sum(m.name.lower().endswith(('copying','license','license.txt','license.md','copying.lessER'.lower())) for m in t))
-                          if name.endswith('patch'): print('CHECK patch size',len(b))
-                      if n.endswith('.dylib'): libs.append(n.split('/')[-1])
-                      if n.split('/')[-1].startswith(('._','.DS_Store')): paths.add('Finder metadata')
-                      if '/Notices/' not in n:
-                          s=(n.encode()+b).replace(bytes([0]),b'').lower()
-                          for hit in re.finditer(rb'/(users|home)/([^/\s]{0,64})/',s):
-                              account=hit.group(2)
-                              who='CI' if account in (b'runner',b'buildbot',b'cerbero',b'builder',b'build',b'jenkins',b'gstbuild') else 'placeholder' if account in (b'%s',b'~',b'..',b'shared',b'username',b'user') else 'unclassified'
-                              paths.add(who+' in '+n.split('/')[-1]+' project-folder='+str(b'iphoneremote' in s[hit.end():hit.end()+140]))
-                          if n.endswith('libavcodec.61.dylib'):
-                              print('CHECK ffmpeg flags',[(x,x.encode() in b) for x in ['--enable-gpl','--enable-nonfree','--disable-gpl']])
-                          for needle,label in [(b'/users/runner/', 'runner'),(b'/private/var/folders/','temp'),(b'/home/','linux home'),(b'/users/','user path')]:
-                              if needle in s.replace(b'/users/runner/',b'') or (label=='runner' and needle in s):
-                                  paths.add(label+' in '+('library' if n.endswith('.dylib') else 'helper' if '/Helpers/' in n else 'app'))
-                  if libs:
-                      print('CHECK libs',len(libs),sorted(libs))
-                      print('CHECK notices',len(notices),sorted(set(n.split('/')[0] for n in notices)))
-                      print('CHECK paths',sorted(paths))
-              scan(raw)
+          import urllib.request as u,re
+          for url in ["https://gstreamer.freedesktop.org/data/pkg/macos/1.26.9/", "https://gstreamer.freedesktop.org/data/pkg/src/1.26.9/", "https://gstreamer.freedesktop.org/src/cerbero/", "https://gstreamer.freedesktop.org/data/pkg/","https://gitlab.freedesktop.org/gstreamer/cerbero/-/tree/1.26.9"]:
+              try:
+                  with u.urlopen(url,timeout=12) as f:
+                      links=re.findall('href="([^"]+)"',f.read(500000).decode())
+                      print('CHECK',url,f.status,[s for s in links if '1.26.9' in s or 'src' in s or 'source' in s][:20])
+              except Exception as e:
+                  print('CHECK',url,str(e)[:70])
