@@ -64,7 +64,7 @@ Your iPhone should now recognize your Mac as a Bluetooth keyboard and mouse. Che
 1. Connect your Mac and iPhone to the same local Wi-Fi network. Connecting the Mac to the iPhone's Personal Hotspot can also work.
 2. Allow Local Network access on the Mac if requested.
 3. Open Control Center on your iPhone and tap **Screen Mirroring**.
-4. Choose the receiver shown in iPhoneRemote (normally **iPhoneRemote Password**) and enter the password displayed by the Mac app.
+4. Choose the receiver shown in iPhoneRemote (normally **iPhoneRemote Password**) and enter the password or PIN if prompted. Keep password protection enabled on shared networks.
 
 Your iPhone's live screen should appear in the floating window. Bluetooth and AirPlay are independent connections; you can also choose **Control without mirroring** from the three-dot menu.
 
@@ -106,7 +106,7 @@ Because the app receives keyboard and mouse events in its own focused control su
 
 The app includes [UxPlay](https://github.com/FDH2/UxPlay) and the required [GStreamer](https://gstreamer.freedesktop.org/) runtime. UxPlay advertises a local AirPlay receiver, accepts the iPhone’s mirroring connection and forwards H.264 video over a loopback RTP socket to the Mac app.
 
-Swift reassembles the video and displays it using Apple's AVFoundation/Core Media APIs. There is no Mac screen capture, external video player or internet relay involved. Audio is not forwarded by the current implementation.
+Swift reassembles the video and displays it using Apple's AVFoundation/Core Media APIs. There is no Mac screen capture, external video player or internet relay involved. To toggle audio playback, use **Play iPhone audio on Mac** in the mirroring menu.
 
 The Bluetooth mouse sends relative movement, not direct touchscreen coordinates. The visible iPhone pointer comes from iOS AssistiveTouch, and not every touch gesture or iOS shortcut has a Bluetooth equivalent.
 
