@@ -26,3 +26,16 @@ The following recipes are starting points for checking libraries and their upstr
 - [pcre2.recipe](https://github.com/GStreamer/cerbero/blob/1.26.9/recipes/pcre2.recipe)
 - [zlib.recipe](https://github.com/GStreamer/cerbero/blob/1.26.9/recipes/zlib.recipe)
 - [proxy-libintl.recipe](https://github.com/GStreamer/cerbero/blob/1.26.9/recipes/proxy-libintl.recipe)
+
+## Companion source ZIP
+
+Distribute `iPhoneRemote-v1.1.1-runtime-sources.zip` alongside the app ZIP as a separate release asset. The source ZIP itself is the download. Do not unpack and select just one archive. It includes 12 upstream source archives, Cerbero (including the recipes and patches), the libffi port, origins.json and SHA256SUMS. These are based on the 1.26.9 recipes. The original binary distribution omitted share/versions.txt, so the recipe versions are not an independent byte-for-byte identification of every binary.
+
+To regenerate locally, run from the repository root in a clean directory with no existing `sources` subdirectory or output ZIP. Requires Python 3, Git, curl and zip.
+
+```sh
+python3 Scripts/collect_runtime_sources.py &&
+(cd sources && zip -0 ../iPhoneRemote-v1.1.1-runtime-sources.zip *)
+```
+
+Publish only after successful verification. The collection script checks each release archive against its recipe digest and both Git checkouts against pinned commit IDs. A regenerated ZIP may have a different overall digest due to timestamps or ZIP metadata.
