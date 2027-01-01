@@ -27,7 +27,7 @@ required = ["coreelements", "app", "videoparsersbad", "rtp", "udp", "libav", "pl
 optional = ["typefindfunctions", "videoconvertscale", "audioparsers", "rtpmanager"]
 origins = {}
 pending = []
-formulae = set()  # OpenSSL and libplist are built from pinned source, not Homebrew.
+formulae = {"openssl@3", "libplist"}
 
 def stage(src, dst):
     src = src.resolve()
@@ -155,7 +155,7 @@ for formula in sorted(formulae):
         if p.is_file() and p.name.lower().startswith(("license", "copying", "notice", "copyright", "authors")):
             shutil.copy2(p, folder / p.name)
 (notices / "homebrew-formulae.json").write_text(json.dumps(metadata, indent=2))
-(notices / "GStreamer.txt").write_text("GStreamer 1.26.11 universal SDK, arm64 slices. Source and license information: https://gstreamer.freedesktop.org/src/ and https://gstreamer.freedesktop.org/data/pkg/src/1.26.11/\n")
+(notices / "GStreamer.txt").write_text("GStreamer 1.26.9 universal SDK, arm64 slices. Source and license information: https://gstreamer.freedesktop.org/src/ and https://gstreamer.freedesktop.org/pkg/macos/1.26.9/\n")
 for folder in [gst / "share", gst / "Resources", framework / "Resources"]:
     if folder.is_dir():
         for name in ["licenses", "license", "doc"]:

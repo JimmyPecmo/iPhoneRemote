@@ -3,118 +3,27 @@
 set -euo pipefail
 : "${RUNNER_TEMP:?}" "${GITHUB_WORKSPACE:?}"
 case "${1:-}" in
-libplist)
-set -euo pipefail
-export HOMEBREW_NO_AUTO_UPDATE=1
-# Build and test natively on Apple silicon.
-for tool in cmake pkg-config autoconf automake glibtoolize; do
-  if ! command -v "$tool" >/dev/null; then
-    if [ "${LOCAL_BUILD:-}" = yes ]; then echo "Missing $tool"; exit 1; fi
-    if [ "$tool" = glibtoolize ]; then brew install libtool; else brew install "$tool"; fi
-  fi
-done
-export ARM_DEPS_PREFIX="$RUNNER_TEMP/arm-deps"
-mkdir -p "$ARM_DEPS_PREFIX/opt" "$ARM_DEPS_PREFIX/lib/pkgconfig"
-export MACOSX_DEPLOYMENT_TARGET=14.0
-# Build both static libraries for arm64 from source.
-git clone --depth 1 --branch 2.7.0 https://github.com/libimobiledevice/libplist.git "$RUNNER_TEMP/libplist"
-if [ ! -f "$ARM_DEPS_PREFIX/opt/libplist/lib/libplist-2.0.a" ]; then
+runtime)
+outer="$RUNNER_TEMP/iPhoneRemote-AppleSilicon.zip"
+inner="$RUNNER_TEMP/iPhoneRemote.zip"
+if [[ -n "${V11_ARCHIVE:-}" ]]; then
+  cp "$V11_ARCHIVE" "$outer"
+else
+  curl -fLSs --retry 3 'https://github.com/JimmyPecmo/iPhoneRemote/releases/download/v1.1/iPhoneRemote-AppleSilicon.zip' -o "$outer"
+fi
 (
-  cd "$RUNNER_TEMP/libplist"
-  CC=clang CXX=clang++ CFLAGS="-arch arm64 -O2" CXXFLAGS="-arch arm64 -O2" LDFLAGS="-arch arm64" \
-    ./autogen.sh --prefix="$ARM_DEPS_PREFIX/opt/libplist" --enable-static --disable-shared --without-cython --without-tools --without-tests
-  make -j 3
-  make install
+  cd "$RUNNER_TEMP"
+  echo '9bec6332b48da41ec16bf7fd9ad76f7b69924f0c962da06745167915dab8acc0  iPhoneRemote-AppleSilicon.zip' | shasum -a 256 -c -
+  unzip -p "$outer" iPhoneRemote.zip > "$inner"
+  echo '306610754e095976c0d9f63b776ea38e1622d7562ef6545a7ea82aefe706b20d  iPhoneRemote.zip' | shasum -a 256 -c -
 )
-fi
-;;
-openssl)
-set -euo pipefail
-export ARM_DEPS_PREFIX="$RUNNER_TEMP/arm-deps"
-export MACOSX_DEPLOYMENT_TARGET=14.0
-git clone --depth 1 --branch openssl-3.5.9 https://github.com/openssl/openssl.git "$RUNNER_TEMP/openssl"
-if [ ! -f "$ARM_DEPS_PREFIX/opt/openssl@3/lib/libcrypto.a" ]; then
-(
-  cd "$RUNNER_TEMP/openssl"
-  ./Configure darwin64-arm64-cc no-shared no-tests no-module --prefix="$ARM_DEPS_PREFIX/opt/openssl@3" --openssldir="$ARM_DEPS_PREFIX/opt/openssl@3/ssl" --libdir=lib
-  make -j 3 build_libs
-  make install_dev
-)
-fi
-for formula in libplist openssl@3; do
-  for pc in "$ARM_DEPS_PREFIX/opt/$formula"/lib/pkgconfig/*.pc; do
-    test -f "$pc" || continue
-    cp "$pc" "$ARM_DEPS_PREFIX/lib/pkgconfig/"
-  done
-done
-lipo "$ARM_DEPS_PREFIX/opt/libplist/lib/libplist-2.0.a" -verify_arch arm64
-lipo "$ARM_DEPS_PREFIX/opt/openssl@3/lib/libcrypto.a" -verify_arch arm64
-;;
-download)
-set -euo pipefail
-GST_VERSION=1.26.11
-base="https://gstreamer.freedesktop.org/data/pkg/macos/$GST_VERSION"
-mkdir -p "$RUNNER_TEMP/gst-packages"
-cd "$RUNNER_TEMP/gst-packages"
-for pkg in "gstreamer-1.0-$GST_VERSION-universal.pkg" "gstreamer-1.0-devel-$GST_VERSION-universal.pkg"; do
-  if [ ! -f "$pkg" ]; then curl -fsSL --retry 3 "$base/$pkg" -o "$pkg"; fi
-  case "$pkg" in
-    gstreamer-1.0-1.26.11-universal.pkg) sha=bd6f3ad26126a6db726608f15622efaec383d672daa0a309775785d42c326f9c ;;
-    gstreamer-1.0-devel-1.26.11-universal.pkg) sha=5135a7bc87a75a512f0017aa52e9774d47a5d3eca380210b815d5dc0648bb7bf ;;
-    *) exit 1 ;;
-  esac
-  echo "$sha  $pkg" | shasum -a 256 -c -
-done
-sudo installer -pkg "$RUNNER_TEMP/gst-packages/gstreamer-1.0-1.26.11-universal.pkg" -target /
-sudo installer -pkg "$RUNNER_TEMP/gst-packages/gstreamer-1.0-devel-1.26.11-universal.pkg" -target /
-;;
-receiver)
-set -euo pipefail
-export ARM_DEPS_PREFIX="$RUNNER_TEMP/arm-deps"
-export MACOSX_DEPLOYMENT_TARGET=14.0
-export GST_FRAMEWORK=/Library/Frameworks/GStreamer.framework
-GST_LIB_DIR="$GST_FRAMEWORK/Versions/1.0/lib"
-if [ ! -f "$GST_LIB_DIR/libgstsdp-1.0.dylib" ]; then
-  GST_LIB_DIR="$GST_FRAMEWORK/Libraries"
-fi
-test -f "$GST_LIB_DIR/libgstsdp-1.0.dylib"
-for library in gstsdp-1.0 gstvideo-1.0 gstapp-1.0 gstreamer-1.0 glib-2.0 gobject-2.0; do
-  lipo "$GST_LIB_DIR/lib$library.dylib" -verify_arch arm64
-done
-echo "Using GStreamer libraries in $GST_LIB_DIR"
-cd "$GITHUB_WORKSPACE"
-export PKG_CONFIG_LIBDIR="$ARM_DEPS_PREFIX/opt/libplist/lib/pkgconfig:$ARM_DEPS_PREFIX/opt/openssl@3/lib/pkgconfig:$GST_FRAMEWORK/Libraries/pkgconfig:$GST_FRAMEWORK/Versions/Current/lib/pkgconfig"
-export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
-pkg-config --modversion libplist-2.0 openssl gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-sdp-1.0
-export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
-git clone --depth 1 --branch v1.73.7 https://github.com/FDH2/UxPlay.git "$RUNNER_TEMP/UxPlay"
-# Upstream CMake normally chooses libraries for the running CPU.
-# Keep only our explicitly selected ARM-compatible pkg-config paths.
-python3 - <<'PY'
-import os, pathlib
-root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "UxPlay"
-for name in ("lib/CMakeLists.txt", "renderers/CMakeLists.txt"):
-    p = root / name
-    text = p.read_text()
-    text = "\n".join(line for line in text.split("\n") if "set( ENV{PKG_CONFIG_PATH}" not in line and "set(PKG_CONFIG_EXECUTABLE" not in line)
-    p.write_text(text)
-PY
-cmake -S "$RUNNER_TEMP/UxPlay" -B "$RUNNER_TEMP/uxplay-build" \
-  -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
-  -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DNO_MARCH_NATIVE=ON \
-  -DPKG_CONFIG_EXECUTABLE="$(command -v pkg-config)" \
-  -DLIBPLIST="$ARM_DEPS_PREFIX/opt/libplist/lib/libplist-2.0.a" \
-  -DLIBCRYPTO="$ARM_DEPS_PREFIX/opt/openssl@3/lib/libcrypto.a" \
-  -DCMAKE_EXE_LINKER_FLAGS="-L$GST_LIB_DIR -Wl,-rpath,$GST_LIB_DIR -Wl,-headerpad_max_install_names" \
-  -DCMAKE_LIBRARY_PATH="$GST_LIB_DIR"
-cmake --build "$RUNNER_TEMP/uxplay-build" --parallel 3 --verbose
-mkdir -p dist
-python3 Scripts/bundle_airplay.py "$RUNNER_TEMP/uxplay-build/uxplay" dist/iPhoneRemote.app
-git -C "$RUNNER_TEMP/UxPlay" archive --format=tar.gz --prefix=UxPlay-1.73.7/ HEAD > dist/iPhoneRemote.app/Contents/Resources/AirPlay/Notices/UxPlay-1.73.7-source.tar.gz
-git -C "$RUNNER_TEMP/UxPlay" diff > dist/iPhoneRemote.app/Contents/Resources/AirPlay/Notices/UxPlay-cross-build.patch
-git -C "$RUNNER_TEMP/libplist" archive --format=tar.gz --prefix=libplist-2.7.0/ HEAD > dist/iPhoneRemote.app/Contents/Resources/AirPlay/Notices/libplist-2.7.0-source.tar.gz
-git -C "$RUNNER_TEMP/openssl" archive --format=tar.gz --prefix=openssl-3.5.9/ HEAD > dist/iPhoneRemote.app/Contents/Resources/AirPlay/Notices/openssl-3.5.9-source.tar.gz
-file dist/iPhoneRemote.app/Contents/Helpers/uxplay
+ditto -x -k "$inner" "$RUNNER_TEMP/original"
+original="$RUNNER_TEMP/original/iPhoneRemote.app"
+codesign --verify --deep --strict "$original"
+dest=dist/iPhoneRemote.app/Contents
+mkdir -p "$dest/Resources"
+ditto --norsrc "$original/Contents/Helpers" "$dest/Helpers"
+ditto --norsrc "$original/Contents/Resources/AirPlay" "$dest/Resources/AirPlay"
 ;;
 verify)
 set -euo pipefail
@@ -215,7 +124,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 plutil -lint "$APP/Contents/Info.plist"
 cp LICENSE THIRD_PARTY.md "$APP/Contents/Resources/"
-cp .github/workflows/build.yml Scripts/bundle_airplay.py Scripts/stage.sh "$APP/Contents/Resources/AirPlay/Notices/"
+cp Scripts/Runtime/build.yml Scripts/bundle_airplay.py Scripts/stage.sh "$APP/Contents/Resources/AirPlay/Notices/"
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 file "$APP/Contents/MacOS/iPhoneRemote"
@@ -245,7 +154,9 @@ lib = next(pathlib.Path('Resources/AirPlay/lib').glob('libgstreamer-1.0*.dylib')
 gst = c.CDLL(str(lib.resolve()))
 gst.gst_init(None, None)
 gst.gst_version_string.restype = c.c_char_p
-print(gst.gst_version_string().decode())
+version = gst.gst_version_string().decode()
+print(version)
+if version != "GStreamer 1.26.9": raise SystemExit("Unexpected GStreamer runtime")
 print('Runtime libraries',len(list(pathlib.Path('Resources/AirPlay/lib').rglob('*.dylib'))))
 gst.gst_element_factory_find.argtypes = [c.c_char_p]
 gst.gst_element_factory_find.restype = c.c_void_p

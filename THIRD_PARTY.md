@@ -10,6 +10,4 @@ The helper uses [libplist 2.7.0](https://github.com/libimobiledevice/libplist/tr
 
 ## Multimedia runtime
 
-The build selects arm64 libraries and plugins from the [GStreamer 1.26.11 macOS SDK](https://gstreamer.freedesktop.org/data/pkg/macos/1.26.11/), relocates library references and signs the bundled files locally. See GStreamer-licenses in the Notices directory for individual terms, including those for FFmpeg components. [Upstream SDK source package](https://gstreamer.freedesktop.org/data/pkg/src/1.26.11/cerbero-1.26.11.tar.gz), [GStreamer sources](https://gstreamer.freedesktop.org/src/) and [Cerbero build recipes](https://gitlab.freedesktop.org/gstreamer/cerbero/-/tree/1.26.11).
-
-SHA-256 for `cerbero-1.26.11.tar.gz` is `0aaba7b31fc40db84f6a732efabd6084519e4ba9146b940ab7fed6ebc8191c35`.
+Version 1.1.1 retains the prebuilt Apple silicon receiver, GStreamer 1.26.9 plugins and related libraries from [iPhoneRemote v1.1](https://github.com/JimmyPecmo/iPhoneRemote/releases/tag/v1.1). The original packaging script and build workflow accompany the dependency notices. The historical installers may no longer be available. See GStreamer-licenses in the Notices directory for the individual terms, including those for FFmpeg components. See [GStreamer sources](https://gstreamer.freedesktop.org/src/) and [Cerbero 1.26.9 recipes](https://gitlab.freedesktop.org/gstreamer/cerbero/-/tree/1.26.9).

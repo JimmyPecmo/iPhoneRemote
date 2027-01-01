@@ -1,90 +1,17 @@
 name: Build iPhoneRemote
 on:
-  push:
-    branches: [main, release/1.1.1]
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: iphone-remote-cached-build-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
   build:
-    runs-on: macos-26
-    timeout-minutes: 35
+    runs-on: macos-15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Restore finished AirPlay runtime
-        id: runtime-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            dist/iPhoneRemote.app/Contents/Helpers
-            dist/iPhoneRemote.app/Contents/Resources/AirPlay
-          key: airplay-arm64-macos14-${{ hashFiles('Scripts/stage.sh', 'Scripts/bundle_airplay.py', '.github/workflows/build.yml') }}
-      - name: Restore compiled ARM dependencies
-        if: steps.runtime-cache.outputs.cache-hit != 'true'
-        id: arm-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/arm-deps
-          key: arm-deps-macos14-libplist-2.7.0-openssl-3.5.9-v1
-      - name: Build ARM dependencies
-        if: steps.runtime-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: bash Scripts/stage.sh libplist
-      - name: Compile OpenSSL
-        if: steps.runtime-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: bash Scripts/stage.sh openssl
-      - name: Cache verified ARM dependencies
-        if: steps.runtime-cache.outputs.cache-hit != 'true' && steps.arm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/arm-deps
-          key: arm-deps-macos14-libplist-2.7.0-openssl-3.5.9-v1
-      - name: Restore GStreamer SDK installers
-        if: steps.runtime-cache.outputs.cache-hit != 'true'
-        id: gst-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/gst-packages
-          key: gstreamer-universal-1.26.11-pkg-v1
-      - name: Verify and install GStreamer SDK
-        if: steps.runtime-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: bash Scripts/stage.sh download
-      - name: Cache verified GStreamer installers
-        if: steps.runtime-cache.outputs.cache-hit != 'true' && steps.gst-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/gst-packages
-          key: gstreamer-universal-1.26.11-pkg-v1
-      - name: Build receiver
-        if: steps.runtime-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: bash Scripts/stage.sh receiver
-      - name: Cache packaged AirPlay runtime
-        if: steps.runtime-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            dist/iPhoneRemote.app/Contents/Helpers
-            dist/iPhoneRemote.app/Contents/Resources/AirPlay
-          key: airplay-arm64-macos14-${{ hashFiles('Scripts/stage.sh', 'Scripts/bundle_airplay.py', '.github/workflows/build.yml') }}
-      - name: Verify cached or freshly built receiver
-        shell: bash
-        run: bash Scripts/stage.sh verify
-      - name: Compile and package
-        shell: bash
-        run: bash Scripts/stage.sh package
-      - name: Test packaged app on Apple silicon
-        shell: bash
-        run: bash Scripts/stage.sh test
-      - name: Check bundled GStreamer plugins without opening a network receiver
-        run: bash Scripts/stage.sh plugins
+      - run: bash Scripts/build-local.sh
       - uses: actions/upload-artifact@v6
         with:
           name: unpack-for-release

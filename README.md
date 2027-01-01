@@ -123,24 +123,23 @@ The Bluetooth mouse sends relative movement, not direct touchscreen coordinates.
 
 - `Sources/main.swift` — native AppKit interface, Bluetooth HID, input handling and preferences.
 - `Sources/ScreenMirror.swift` — AirPlay receiver lifecycle, local RTP handling and video display.
-- `Scripts/bundle_airplay.py` — bundles the native receiver and runtime dependencies.
-- `.github/workflows/build.yml` — GitHub Actions build, tests and Apple silicon app packaging.
-
-The workflow builds and tests the arm64 app on an Apple silicon runner and packages its dependencies into a single app bundle.
+- `Scripts/build-local.sh` and `Scripts/stage.sh` — package and test the Apple silicon app.
+- `Scripts/Runtime/build.yml` and `Scripts/bundle_airplay.py` — archived instructions for the v1.1 runtime. The historical SDK URLs may be unavailable.
 
 ## Building and licensing
 
-### Local build on Apple silicon
+On an Apple silicon Mac, use Terminal with Apple's command line tools and Python 3. From the checkout run:
 
-Run `bash Scripts/build-local.sh --check` to check prerequisites without installing software. Use native Terminal with Xcode command line tools, Python 3, CMake, pkg-config, Autoconf, Automake, GNU Libtool and the GStreamer 1.26.11 runtime and development SDK. These tools are only for building.
+```sh
+bash Scripts/build-local.sh --check
+bash Scripts/build-local.sh
+```
 
-If you choose to install the pinned GStreamer packages, `bash Scripts/build-local.sh --install-sdk` prompts for confirmation, downloads and verifies both installers, then requests administrator privileges. This changes the system-wide GStreamer framework and may replace a different version. Skip this step if you want to keep your current SDK.
+No Homebrew, system GStreamer installation, administrator access or hosted runner is required. The build downloads the original [v1.1 release asset](https://github.com/JimmyPecmo/iPhoneRemote/releases/tag/v1.1) for its AirPlay components. Keep that asset available. To use a previously saved copy, run `bash Scripts/build-local.sh --archive "$HOME/Downloads/iPhoneRemote-AppleSilicon.zip"` instead of the second command. Use the original outer ZIP.
 
-Once the checks pass, run `bash Scripts/build-local.sh`. The build downloads upstream sources, compiles in a private temporary directory, and tests the packaged app before copying it to `dist/iPhoneRemote-v1.1.1-AppleSilicon.zip`. It checks the extracted ZIP entries for the local account name and home path. Short usernames can cause false matches. Review any match before publishing.
+The script verifies both v1.1 archive hashes and the app signature, copies the helpers and AirPlay resources, then compiles the current Swift sources, generates the icon and signs the app locally. The pinned runtime includes GStreamer 1.26.9. This is a rebuild of the app using precompiled dependencies. It does not recompile the third-party runtime.
 
-### GitHub Actions
-
-Run **Build iPhoneRemote** from GitHub Actions. For v1.1.1, extract the `unpack-for-release` artifact once and distribute only the enclosed `iPhoneRemote-v1.1.1-AppleSilicon.zip`. The build checks the Swift executable for common local paths and verifies the archive structure. Test Bluetooth input, audio and video on an Apple silicon Mac with an iPhone.
+The script tests the packaged app and checks the new executable for common build paths. It writes `dist/iPhoneRemote-v1.1.1-AppleSilicon.zip` on success. Test Bluetooth control, audio and mirroring with a real phone before publishing. The optional manual Actions workflow wraps this ZIP in a second archive. Publish only the inner ZIP.
 
 The project's original material is dedicated under [CC0 1.0 Universal](LICENSE) to the extent of the author's rights. Bundled dependencies and upstream patches have [separate terms](THIRD_PARTY.md).
 
