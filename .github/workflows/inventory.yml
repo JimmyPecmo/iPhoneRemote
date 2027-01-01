@@ -1,54 +1,21 @@
-name: Test packaged iPhoneRemote on Apple silicon
+name: Verify runtime source archives
 on:
   push:
     branches: [audit/release-inventory]
 permissions:
-  actions: read
   contents: read
 jobs:
-  test:
-    runs-on: macos-15
-    timeout-minutes: 8
+  sources:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/checkout@v6
         with:
-          name: iPhoneRemote-AppleSilicon
-          run-id: 48332229161
-          github-token: ${{ github.token }}
-      - name: Validate package and run native self-tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(uname -m)" = arm64
-          shasum -a 256 iPhoneRemote.zip
-          ditto -x -k iPhoneRemote.zip .
-          codesign --verify --deep --strict iPhoneRemote.app
-          cd iPhoneRemote.app/Contents
-          ./MacOS/iPhoneRemote --self-test
-          ./Helpers/uxplay -h > "$RUNNER_TEMP/ux-help.txt"
-          head -n 3 "$RUNNER_TEMP/ux-help.txt"
-      - name: Check bundled GStreamer plugins without opening a network receiver
-        run: |
-          cd iPhoneRemote.app/Contents
-          export GST_PLUGIN_SYSTEM_PATH_1_0="$PWD/Resources/AirPlay/lib/gstreamer-1.0"
-          export GST_PLUGIN_PATH_1_0=""
-          export GST_PLUGIN_SCANNER_1_0="$PWD/Helpers/gst-plugin-scanner"
-          export GST_REGISTRY_1_0="$RUNNER_TEMP/registry.bin"
-          python3 - <<'PY'
-          import ctypes as c, pathlib
-          lib = next(pathlib.Path('Resources/AirPlay/lib').glob('libgstreamer-1.0*.dylib'))
-          gst = c.CDLL(str(lib.resolve()))
-          gst.gst_init(None, None)
-          gst.gst_version_string.restype = c.c_char_p
-          print(gst.gst_version_string().decode())
-          print('Runtime libraries',len(list(pathlib.Path('Resources/AirPlay/lib').rglob('*.dylib'))))
-          print('Notices', sorted(set(p.name for p in pathlib.Path('Resources/AirPlay/Notices/GStreamer-licenses').iterdir())))
-          gst.gst_element_factory_find.argtypes = [c.c_char_p]
-          gst.gst_element_factory_find.restype = c.c_void_p
-          missing = []
-          for item in ('osxaudiosink','audioconvert','audioresample','volume','level','udpsink','rtph264pay','h264parse','appsrc','avdec_aac'):
-              if not gst.gst_element_factory_find(item.encode()):
-                  missing.append(item)
-          print('Missing elements', missing)
-          assert not missing
-          PY
+          persist-credentials: false
+      - run: python3 collect.py
+      - uses: actions/upload-artifact@v6
+        with:
+          name: iPhoneRemote-v1.1.1-runtime-sources
+          path: sources/
+          if-no-files-found: error
+          compression-level: 0
