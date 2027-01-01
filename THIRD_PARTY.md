@@ -10,4 +10,6 @@ The helper uses [libplist 2.7.0](https://github.com/libimobiledevice/libplist/tr
 
 ## Multimedia runtime
 
-The build selects arm64 libraries and plugins from the [GStreamer 1.26.9 macOS SDK](https://gstreamer.freedesktop.org/data/pkg/macos/1.26.9/), relocates library references and signs the bundled files locally. See GStreamer-licenses in the Notices directory for individual terms, including those for FFmpeg components. [GStreamer sources](https://gstreamer.freedesktop.org/src/) and [Cerbero build recipes](https://gitlab.freedesktop.org/gstreamer/cerbero/-/tree/1.26.9).
+The build selects arm64 libraries and plugins from the [GStreamer 1.26.11 macOS SDK](https://gstreamer.freedesktop.org/data/pkg/macos/1.26.11/), relocates library references and signs the bundled files locally. See GStreamer-licenses in the Notices directory for individual terms, including those for FFmpeg components. [Upstream SDK source package](https://gstreamer.freedesktop.org/data/pkg/src/1.26.11/cerbero-1.26.11.tar.gz), [GStreamer sources](https://gstreamer.freedesktop.org/src/) and [Cerbero build recipes](https://gitlab.freedesktop.org/gstreamer/cerbero/-/tree/1.26.11).
+
+SHA-256 for `cerbero-1.26.11.tar.gz` is `0aaba7b31fc40db84f6a732efabd6084519e4ba9146b940ab7fed6ebc8191c35`.
