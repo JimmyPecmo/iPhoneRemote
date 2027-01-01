@@ -7,10 +7,10 @@ permissions:
   contents: read
 concurrency:
   group: iphone-remote-cached-build-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
         with:
@@ -36,22 +36,33 @@ jobs:
         run: |
           set -euo pipefail
           export HOMEBREW_NO_AUTO_UPDATE=1
-          # All CI tools execute on Intel. Only the deliverable is arm64.
-          brew install cmake pkg-config autoconf automake libtool
+          # Build and test natively on Apple silicon.
+          for tool in cmake pkg-config autoconf automake glibtoolize; do
+            if ! command -v "$tool" >/dev/null; then
+              if [ "$tool" = glibtoolize ]; then brew install libtool; else brew install "$tool"; fi
+            fi
+          done
           export ARM_DEPS_PREFIX="$RUNNER_TEMP/arm-deps"
           mkdir -p "$ARM_DEPS_PREFIX/opt" "$ARM_DEPS_PREFIX/lib/pkgconfig"
           export MACOSX_DEPLOYMENT_TARGET=14.0
-          # Build both static libraries for arm64; no foreign Homebrew bottles.
+          # Build both static libraries for arm64 from source.
           git clone --depth 1 --branch 2.7.0 https://github.com/libimobiledevice/libplist.git "$RUNNER_TEMP/libplist"
           if [ ! -f "$ARM_DEPS_PREFIX/opt/libplist/lib/libplist-2.0.a" ]; then
           (
             cd "$RUNNER_TEMP/libplist"
             CC=clang CXX=clang++ CFLAGS="-arch arm64 -O2" CXXFLAGS="-arch arm64 -O2" LDFLAGS="-arch arm64" \
-              ./autogen.sh --host=aarch64-apple-darwin --build=x86_64-apple-darwin --prefix="$ARM_DEPS_PREFIX/opt/libplist" --enable-static --disable-shared --without-cython --without-tools --without-tests
+              ./autogen.sh --prefix="$ARM_DEPS_PREFIX/opt/libplist" --enable-static --disable-shared --without-cython --without-tools --without-tests
             make -j 3
             make install
           )
           fi
+      - name: Compile OpenSSL
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ARM_DEPS_PREFIX="$RUNNER_TEMP/arm-deps"
+          export MACOSX_DEPLOYMENT_TARGET=14.0
           git clone --depth 1 --branch openssl-3.5.9 https://github.com/openssl/openssl.git "$RUNNER_TEMP/openssl"
           if [ ! -f "$ARM_DEPS_PREFIX/opt/openssl@3/lib/libcrypto.a" ]; then
           (
@@ -157,8 +168,6 @@ jobs:
           git -C "$RUNNER_TEMP/UxPlay" diff > dist/iPhoneRemote.app/Contents/Resources/AirPlay/Notices/UxPlay-cross-build.patch
           git -C "$RUNNER_TEMP/libplist" archive --format=tar.gz --prefix=libplist-2.7.0/ HEAD > dist/iPhoneRemote.app/Contents/Resources/AirPlay/Notices/libplist-2.7.0-source.tar.gz
           git -C "$RUNNER_TEMP/openssl" archive --format=tar.gz --prefix=openssl-3.5.9/ HEAD > dist/iPhoneRemote.app/Contents/Resources/AirPlay/Notices/openssl-3.5.9-source.tar.gz
-          # Intel cannot execute the ARM helper; bundle_airplay.py checks its
-          # architecture, every linked dylib, and the packaged plugins instead.
           file dist/iPhoneRemote.app/Contents/Helpers/uxplay
       - name: Cache packaged AirPlay runtime
         if: steps.runtime-cache.outputs.cache-hit != 'true'
@@ -277,6 +286,41 @@ jobs:
           ditto -c -k --norsrc --keepParent "$APP" dist/iPhoneRemote-v1.1.1-AppleSilicon.zip
           python3 Scripts/check_release.py dist/iPhoneRemote-v1.1.1-AppleSilicon.zip
           shasum -a 256 dist/iPhoneRemote-v1.1.1-AppleSilicon.zip
+      - name: Test packaged app on Apple silicon
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          ditto -x -k dist/iPhoneRemote-v1.1.1-AppleSilicon.zip .
+          codesign --verify --deep --strict iPhoneRemote.app
+          cd iPhoneRemote.app/Contents
+          ./MacOS/iPhoneRemote --self-test
+          ./Helpers/uxplay -h > "$RUNNER_TEMP/ux-help.txt"
+          head -n 3 "$RUNNER_TEMP/ux-help.txt"
+      - name: Check bundled GStreamer plugins without opening a network receiver
+        run: |
+          cd iPhoneRemote.app/Contents
+          export GST_PLUGIN_SYSTEM_PATH_1_0="$PWD/Resources/AirPlay/lib/gstreamer-1.0"
+          export GST_PLUGIN_PATH_1_0=""
+          export GST_PLUGIN_SCANNER_1_0="$PWD/Helpers/gst-plugin-scanner"
+          export GST_REGISTRY_1_0="$RUNNER_TEMP/registry.bin"
+          python3 - <<'PY'
+          import ctypes as c, pathlib
+          lib = next(pathlib.Path('Resources/AirPlay/lib').glob('libgstreamer-1.0*.dylib'))
+          gst = c.CDLL(str(lib.resolve()))
+          gst.gst_init(None, None)
+          gst.gst_version_string.restype = c.c_char_p
+          print(gst.gst_version_string().decode())
+          print('Runtime libraries',len(list(pathlib.Path('Resources/AirPlay/lib').rglob('*.dylib'))))
+          gst.gst_element_factory_find.argtypes = [c.c_char_p]
+          gst.gst_element_factory_find.restype = c.c_void_p
+          missing = []
+          for item in ('osxaudiosink','audioconvert','audioresample','volume','level','udpsink','rtph264pay','h264parse','appsrc','avdec_aac'):
+              if not gst.gst_element_factory_find(item.encode()):
+                  missing.append(item)
+          print('Missing elements', missing)
+          assert not missing
+          PY
       - uses: actions/upload-artifact@v6
         with:
           name: unpack-for-release

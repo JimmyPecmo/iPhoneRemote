@@ -126,7 +126,7 @@ The Bluetooth mouse sends relative movement, not direct touchscreen coordinates.
 - `Scripts/bundle_airplay.py` — bundles the native receiver and runtime dependencies.
 - `.github/workflows/build.yml` — GitHub Actions build, tests and Apple silicon app packaging.
 
-The workflow cross-compiles the arm64 app on an Intel macOS runner and packages its dependencies into a single app bundle.
+The workflow builds and tests the arm64 app on an Apple silicon runner and packages its dependencies into a single app bundle.
 
 ## Building and licensing
 

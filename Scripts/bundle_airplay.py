@@ -27,7 +27,7 @@ required = ["coreelements", "app", "videoparsersbad", "rtp", "udp", "libav", "pl
 optional = ["typefindfunctions", "videoconvertscale", "audioparsers", "rtpmanager"]
 origins = {}
 pending = []
-formulae = {"openssl@3", "libplist"}
+formulae = set()  # OpenSSL and libplist are built from pinned source, not Homebrew.
 
 def stage(src, dst):
     src = src.resolve()
