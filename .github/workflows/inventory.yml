@@ -16,4 +16,4 @@ jobs:
                       links=re.findall('href="([^"]+)"',f.read(500000).decode(errors='ignore'))
                       print('CHECK',url,f.status,[s for s in links if not re.match(r'^1[.][0-9]',s) or s.startswith('1.26.')][-36:])
               except Exception as e: print('CHECK',url,str(e)[:70])
-          with cf.ThreadPoolExecutor(4) as pool: list(pool.map(check,["https://gstreamer.freedesktop.org/data/pkg/","https://gstreamer.freedesktop.org/data/pkg/src/","https://gstreamer.freedesktop.org/data/pkg/macos/","https://gstreamer.freedesktop.org/data/pkg/osx/1.26.9/","https://gstreamer.freedesktop.org/data/pkg/macos/1.26.9/gstreamer-1.0-1.26.9-universal.pkg.sha256sum","https://gstreamer.freedesktop.org/data/"]))
+          with cf.ThreadPoolExecutor(4) as pool: list(pool.map(check,["https://gstreamer.freedesktop.org/data/pkg/macos/1.26.11/","https://gstreamer.freedesktop.org/data/pkg/src/1.26.11/","https://gstreamer.freedesktop.org/data/pkg/macos/1.26.10/","https://gstreamer.freedesktop.org/data/pkg/src/1.26.10/"]))
